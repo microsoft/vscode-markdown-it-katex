@@ -403,9 +403,13 @@ function inlineBareBlock(state: StateInline, silent: boolean): boolean {
     return true;
 }
 
+// Parts of html where math must not be detected: comments, raw/code elements and tags (including attribute values)
+const htmlNonTextRegex = /<!--[\s\S]*?(?:-->|$)|<(pre|code|script|style|textarea)(?=[\s/>])[\s\S]*?(?:<\/\1\s*>|$)|<\/?[a-zA-Z][^\s/>]*(?:[^>"']|"[^"]*"|'[^']*')*>?/gi;
+
 // For any html block that contains math, replace the html block token with new tokens that separate out
-// the html blocks from the math
-function handleMathInHtml(state: StateCore, mathType: string, mathMarkup: string, mathRegex: RegExp) {
+// the html blocks from the math. Math is found by running the same rules used outside of html on each
+// run of text in the html block.
+function handleMathInHtml(state: StateCore, mathType: string, mathMarkup: string) {
     const tokens = state.tokens;
 
     for (let index = tokens.length - 1; index >= 0; index--) {
@@ -417,40 +421,52 @@ function handleMathInHtml(state: StateCore, mathType: string, mathMarkup: string
         }
 
         const content = currentToken.content;
+        let htmlStart = 0;
+        const pushHtml = (end: number) => {
+            if (end > htmlStart) {
+                newTokens.push({ ...currentToken, type: "html_block", map: null, content: content.slice(htmlStart, end) } as Token);
+            }
+        };
 
-        // Process for each math referenced within the html block
-        for (const match of content.matchAll(mathRegex)) {
-            if (!match.groups) {
-                continue;
+        let textStart = 0;
+        for (const nonText of [...content.matchAll(htmlNonTextRegex), undefined]) {
+            const textEnd = nonText ? nonText.index! : content.length;
+            const inline = new state.md.inline.State(content.slice(textStart, textEnd), state.md, state.env, []);
+            while (inline.pos < inline.posMax) {
+                const pos = inline.pos;
+                const tokenCount = inline.tokens.length;
+
+                // Skip escaped characters, like markdown-it's escape rule which runs before the math rules
+                if (inline.src[pos] === '\\' && /^[!-\/:-@\[-`{-~]$/.test(inline.src[pos + 1] ?? '')) {
+                    inline.pos += 2;
+                } else if (!inlineMathBlock(inline, false) && !inlineMath(inline, false)) {
+                    inline.pos += 1;
+                }
+
+                const math = inline.tokens.length > tokenCount ? inline.tokens[inline.tokens.length - 1] : undefined;
+                if (math?.type === mathType) {
+                    pushHtml(textStart + pos);
+                    newTokens.push({
+                        ...currentToken,
+                        type: mathType,
+                        map: null,
+                        content: math.content,
+                        markup: mathMarkup,
+                        block: true,
+                        tag: "math",
+                    } as Token);
+                    htmlStart = textStart + inline.pos;
+                }
             }
 
-            const html_before_math = match.groups.html_before_math;
-            const math = match.groups.math;
-            const html_after_math = match.groups.html_after_math;
-
-            if (html_before_math) {
-                newTokens.push({ ...currentToken, type: "html_block", map: null, content: html_before_math } as Token);
-            }
-
-            if (math) {
-                newTokens.push({
-                    ...currentToken,
-                    type: mathType,
-                    map: null,
-                    content: math,
-                    markup: mathMarkup,
-                    block: true,
-                    tag: "math",
-                } as Token);
-            }
-
-            if (html_after_math) {
-                newTokens.push({ ...currentToken, type: "html_block", map: null, content: html_after_math } as Token);
+            if (nonText) {
+                textStart = nonText.index! + nonText[0].length;
             }
         }
 
         // Replace the original html_block token with the newly expanded tokens
         if (newTokens.length > 0) {
+            pushHtml(content.length);
             tokens.splice(index, 1, ...newTokens);
         }
     }
@@ -490,21 +506,15 @@ export default function (md: import('markdown-it'), options?: MarkdownKatexOptio
         alt: ['paragraph', 'reference', 'blockquote', 'list']
     });
 
-    // Regex to capture any html prior to math block, the math block (single or multi line), and any html after the math block
-    const math_block_within_html_regex = /(?<html_before_math>[\s\S]*?)\$\$(?<math>[\s\S]+?)\$\$(?<html_after_math>(?:(?!\$\$[\s\S]+?\$\$)[\s\S])*)/gm;
-
-    // Regex to capture any html prior to math inline, the math inline (single line), and any html after the math inline
-    const math_inline_within_html_regex = /(?<html_before_math>[\s\S]*?)\$(?<math>.*?)\$(?<html_after_math>(?:(?!\$.*?\$)[\s\S])*)/gm;
-
     if (enableMathBlockInHtml) {
         md.core.ruler.push("math_block_in_html_block", (state) => {
-            return handleMathInHtml(state, "math_block", "$$", math_block_within_html_regex);
+            return handleMathInHtml(state, "math_block", "$$");
         });
     }
 
     if (enableMathInlineInHtml) {
         md.core.ruler.push("math_inline_in_html_block", (state) => {
-            return handleMathInHtml(state, "math_inline", "$", math_inline_within_html_regex);
+            return handleMathInHtml(state, "math_inline", "$");
         });
     }
     // #endregion
