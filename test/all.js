@@ -52,3 +52,33 @@ runTest(path.join(__dirname, 'fixtures', 'bare.txt'), mdIt().use(mdk, { enableBa
 runTest(path.join(__dirname, 'fixtures', 'math-in-html.txt'), mdIt({ html: true }).use(mdk, { enableMathBlockInHtml: true, enableMathInlineInHtml: true }));
 
 runTest(path.join(__dirname, 'fixtures', 'fence.txt'), mdIt({ html: true }).use(mdk, { enableFencedBlocks: true }));
+
+// Math inside of html should be found exactly as it is outside of html
+const mdMathInHtml = mdIt({ html: true }).use(mdk, { enableMathBlockInHtml: true, enableMathInlineInHtml: true });
+
+/** @param {any[]} tokens @returns {string[]} */
+const mathTokens = (tokens) => tokens.flatMap(t => t.children ? mathTokens(t.children) : t.type.startsWith('math') ? [`${t.type}: ${t.content}`] : []);
+
+for (const text of [
+	'It costs $5 today and $10',
+	'It costs $5 today and $x$',
+	'$x$ and $y$',
+	'\\$x$ and $a\\$b$',
+	'\\\\$x$',
+	'$x $y$ z$',
+	'$HOME/$',
+	'Costs $$5 and $$10',
+	'$$x$$ and $y$',
+	'\\$$x$$ and $$a\\$$b$$',
+	'$$a$$$b$',
+	'$a$$$b$$',
+	'$a $$b$$ c$',
+	'$$$x$$$',
+	'$$a$$ then $HOME/$',
+]) {
+	tape(`Math in html matches math outside of html: ${text}`, (t) => {
+		t.plan(1);
+		// Prefix so that `$$` at the start is not parsed as a block outside of html
+		t.deepEqual(mathTokens(mdMathInHtml.parse(`<p>Text: ${text}</p>`, {})), mathTokens(mdMathInHtml.parse(`Text: ${text}`, {})));
+	});
+}
