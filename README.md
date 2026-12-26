@@ -4,6 +4,21 @@ Markdown It plugin that adds [KaTeX](https://github.com/Khan/KaTeX) rendering. T
 
 Originally forked from [@iktakahiro/markdown-it-katex](https://github.com/iktakahiro/markdown-it-katex)
 
+## Development
+
+Development requires Node.js 24.23.0 and npm 11.21.3. With nvm installed,
+set up the repository and run its checks with:
+
+```bash
+nvm use
+npm ci
+npm run compile
+npm test
+```
+
+The repository configuration enforces these tool versions, a seven-day minimum
+package release age, and explicit approval for dependency lifecycle scripts.
+
 ## Usage
 
 Install markdown-it
