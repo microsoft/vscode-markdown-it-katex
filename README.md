@@ -6,9 +6,9 @@ Originally forked from [@iktakahiro/markdown-it-katex](https://github.com/iktaka
 
 ## Development
 
-Development requires Node.js 24.23.0 or newer and npm 11.21.3. The `.nvmrc`
-selects the minimum supported Node.js release so that it remains tested. With
-nvm installed, set up the repository and run its checks with:
+Development requires Node.js 24.23.0 or newer and npm 11.21.3 or newer. The
+`.nvmrc` selects the minimum supported Node.js release so that it remains
+tested. With nvm installed, set up the repository and run its checks with:
 
 ```bash
 nvm use
