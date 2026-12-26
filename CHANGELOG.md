@@ -1,5 +1,8 @@
 # Changelog
 
+# Unreleased
+- Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.
+
 # 1.1.2 — July 7, 2025
 - Fix parsing of multiple inline `$$` blocks on a single line.
 
