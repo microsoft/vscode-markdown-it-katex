@@ -35,7 +35,7 @@ Include the KaTeX stylesheet in your html:
 ```html
 <link
   rel="stylesheet"
-  href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css"
+  href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css"
 />
 ```
 
