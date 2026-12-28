@@ -467,7 +467,7 @@ function escapeHtml(unsafe: string): string {
 }
 
 
-export default function (md: import('markdown-it'), options?: MarkdownKatexOptions) {
+export default function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptions) {
     const katex = options?.katex ?? localKatex;
     const enableBareBlocks = options?.enableBareBlocks;
     const enableMathBlockInHtml = options?.enableMathBlockInHtml;
@@ -567,3 +567,16 @@ export default function (md: import('markdown-it'), options?: MarkdownKatexOptio
 
     // #endregion
 };
+
+// Make the plugin work with both `md.use(require('@vscode/markdown-it-katex'))` and
+// `md.use(require('@vscode/markdown-it-katex').default)`. Bundlers and runtimes that
+// don't unwrap the `default` export of a CommonJS module (e.g. Svelte REPL, Vite SSR)
+// would otherwise get the module namespace object and fail with
+// `TypeError: plugin.apply is not a function`.
+declare const module: { exports: any } | undefined;
+if (typeof module !== 'undefined') {
+	const plugin = module.exports.default;
+	module.exports = plugin;
+	plugin.default = plugin;
+	plugin.__esModule = true;
+}

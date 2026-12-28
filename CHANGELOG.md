@@ -1,6 +1,7 @@
 # Changelog
 
 # Unreleased
+- Fix `TypeError: plugin.apply is not a function` when the package is imported by tools that do not unwrap the CommonJS `default` export. The module itself can now be passed to `md.use(...)` as well as its `default` export.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.
 
 # 1.1.2 — July 7, 2025

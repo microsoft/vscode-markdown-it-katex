@@ -52,3 +52,12 @@ runTest(path.join(__dirname, 'fixtures', 'bare.txt'), mdIt().use(mdk, { enableBa
 runTest(path.join(__dirname, 'fixtures', 'math-in-html.txt'), mdIt({ html: true }).use(mdk, { enableMathBlockInHtml: true, enableMathInlineInHtml: true }));
 
 runTest(path.join(__dirname, 'fixtures', 'fence.txt'), mdIt({ html: true }).use(mdk, { enableFencedBlocks: true }));
+
+tape('module can be used directly or via its default export', t => {
+	const mod = require('../dist/index');
+	t.equal(typeof mod, 'function');
+	t.equal(mod.default, mod);
+	t.equal(mod.__esModule, true);
+	t.equal(mdIt().use(mod).render('$a$'), mdIt().use(mod.default).render('$a$'));
+	t.end();
+});
