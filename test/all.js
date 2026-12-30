@@ -149,8 +149,13 @@ tape('protected content retains Markdown escapes, entities and HTML boundaries',
 	const plain = mdIt({ html: true });
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);
-		for (const text of ['before <code>$a &amp; b$</code>', '<code>$a \\* b$</code>', '<code>\\(x\\)</code>']) {
+		for (const text of ['before <code>$a &amp; b$</code>', '<code>$a \\* b$</code>', '<code>\\(x\\)</code>', '<code>$a*b$ c*</code>']) {
 			t.equal(md.render(text), plain.render(text));
+		}
+		t.deepEqual(math(md, '$x$ <code>$a*b$ c*</code> $y$'), [['math_inline', 'x'], ['math_inline', 'y']]);
+		for (const separator of ['\n', '\n\n']) {
+			const displays = `<div><code>\n\n$$x$$${separator}$$y$$\n\n</code></div>`;
+			t.ok(md.render(displays).includes('$$x$$' + separator + '$$y$$'));
 		}
 		const quoted = '> <div><code>\n>\n> $$x$$\n>\n> </code></div>';
 		t.match(md.render(quoted), /<code>\s*\$\$x\$\$/);
@@ -158,6 +163,14 @@ tape('protected content retains Markdown escapes, entities and HTML boundaries',
 		t.match(md.render(closing), /\$\$ <\/code><\/div>/);
 		t.deepEqual(math(md, closing), [['math_inline', 'y']]);
 	}
+	t.end();
+});
+
+tape('bare equations in code leave the closing tag and following math intact', t => {
+	const plain = mdIt({ html: true });
+	const md = mdIt({ html: true }).use(mdk, { enableBareBlocks: true });
+	const literal = '<code>literal\n\\begin{equation}\nx\n\\end{equation}</code>';
+	t.equal(md.render(literal + '\n\n$y$'), plain.render(literal) + md.render('$y$'));
 	t.end();
 });
 
@@ -182,6 +195,9 @@ tape('raw HTML math is limited to text and each option is independent', t => {
 		t.equal(md.render(literal), mdIt({ html: true }).render(literal), literal);
 	}
 	t.deepEqual(math(md, '<p>$a < b$ then $x$</p>'), [['math_inline', 'a < b'], ['math_inline', 'x']]);
+	for (const comment of ['<!-->', '<!--->']) {
+		t.deepEqual(math(md, `${comment}\n\n<p>$x$</p>\n\n$y$`), [['math_inline', 'x'], ['math_inline', 'y']]);
+	}
 	const split = '<div><code>\n\n<span>\n$x$\n</span>\n\n$y$\n\n$$z$$\n\n</code></div>\n\n<p>$w$</p>';
 	t.deepEqual(math(md, split), [['math_inline', 'w']]);
 	t.deepEqual(math(md, '<p>$x$</p>'), [['math_inline', 'x']]);

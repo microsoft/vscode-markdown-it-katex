@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { containsHtml, handleMathInHtml, isLiteral, rememberContainerSource } from './html';
+import { containsHtml, handleMathInHtml, isLiteral, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -177,7 +177,7 @@ function pushDisplay(state: StateBlock, start: number, display: NonNullable<Retu
     token.content = display.content;
     token.map = [start, display.next];
     token.markup = display.markup;
-    rememberContainerSource(state, token);
+    rememberBlockSource(state, token);
     state.line = display.next;
 }
 
@@ -279,7 +279,7 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
     token.content = (state.getLines(start, next, state.tShift[start], true) + (lastLine ?? '')).trim()
     token.map = [start, state.line];
     token.markup = '$$';
-    rememberContainerSource(state, token);
+    rememberBlockSource(state, token);
     return true;
 }
 
@@ -287,7 +287,7 @@ function inlineBareBlock(state: StateInline, silent: boolean): boolean {
     const text = state.src.slice(state.pos);
 
     // Make sure this is not a normal bare block
-    if (!/^\n\\begin/.test(text)) {
+    if (!/^\n\\begin/.test(text) || isLiteral(state.tokens)) {
         return false;
     }
     state.pos += 1;

@@ -10,18 +10,41 @@ type MatchMath = (src: string, pos: number) => {
     end: number;
 } | undefined;
 
-const containerSource = new WeakMap<Token, string>();
-const literalTokens = new WeakSet<Token[]>();
+const hasHtml = new WeakMap<StateBlock, boolean>();
+const blockSource = new WeakMap<Token, string>();
+const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
+const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number }>();
 
-export function rememberContainerSource(state: StateBlock, token: Token) {
-    // Only during block parsing are the quote/list prefixes stripped by getLines.
-    if (state.md.options.html && state.level > 0 && token.map) {
-        containerSource.set(token, state.getLines(token.map[0], token.map[1], state.blkIndent, false).trim());
+export function rememberBlockSource(state: StateBlock, token: Token) {
+    if (!state.md.options.html || !token.map) {
+        return;
+    }
+    let possible = hasHtml.get(state);
+    if (possible === undefined) {
+        possible = state.src.includes('<');
+        hasHtml.set(state, possible);
+    }
+    if (possible) {
+        // Only the block parser can strip quote/list prefixes while retaining
+        // the original line breaks, including blank lines between displays.
+        const [start, end] = token.map;
+        blockSource.set(token, state.getLines(start, state.skipEmptyLines(end), state.blkIndent, true));
     }
 }
 
 export function isLiteral(tokens: Token[]): boolean {
-    return literalTokens.has(tokens);
+    const context = inlineContexts.get(tokens);
+    if (!context) {
+        return false;
+    }
+    // Only tags recognized by Markdown-it count, not text in backticks or escapes.
+    while (context.next < tokens.length) {
+        const token = tokens[context.next++];
+        if (token.type === 'html_inline') {
+            context.html.scan(token.content);
+        }
+    }
+    return context.html.protected;
 }
 
 // Require tag/attribute syntax, not just angle brackets around a comparison
@@ -41,6 +64,10 @@ class HtmlContext {
 
     get protected(): boolean {
         return !!(this.protectedTags.length || this.until || this.tag);
+    }
+
+    copy(): HtmlContext {
+        return Object.assign(new HtmlContext(), this, { protectedTags: this.protectedTags.slice() });
     }
 
     scan(src: string, text?: (start: number, end: number) => void) {
@@ -100,7 +127,11 @@ class HtmlContext {
                 }
                 pos = markup.lastIndex;
                 switch (match[1]) {
-                    case '!--': this.until = '-->'; break;
+                    case '!--':
+                        // The closing "-->" can overlap the opener in <!--> and <!--->.
+                        pos -= 2;
+                        this.until = '-->';
+                        break;
                     case '![CDATA[': this.until = ']]>'; break;
                     case '?': this.until = '?>'; break;
                     default: this.tag = match[1].toLowerCase();
@@ -115,44 +146,33 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
         return;
     }
     const enabled = options?.enableMathInlineInHtml || options?.enableMathBlockInHtml;
-    if (!enabled && !/<(?:code|pre|script|style|textarea)\b/i.test(state.src)) {
+    if (!enabled && !protectedTag.test(state.src)) {
         return;
     }
     const context = new HtmlContext();
     const candidates = options?.enableLatexDelimiters ? /\$|\\(?:\(|\[)/g : /\$/g;
     const tokens: Token[] = [];
-    let lines: string[] | undefined;
     for (const token of state.tokens) {
-        if (context.protected && token.type === 'math_block' && token.map) {
-            // A display's closing line may also close the protected element.
-            // Recover the inline HTML tokens so subsequent math is not suppressed.
-            token.content = containerSource.get(token)
-                ?? (lines ??= state.src.split('\n')).slice(...token.map).join('\n').trim();
+        const source = context.protected && token.type === 'math_block' ? blockSource.get(token) : undefined;
+        if (source !== undefined) {
+            token.content = source;
             token.type = 'inline';
             token.tag = token.markup = '';
-            token.children = [];
-            state.md.inline.parse(token.content, state.md, state.env, token.children);
         }
-        if (token.type === 'inline' && token.children) {
-            const children: Token[] = [];
-            for (const child of token.children) {
+        if (token.type === 'inline') {
+            // Reparse the complete inline source so emphasis can span a literal
+            // formula and closing HTML tags can re-enable math in the same run.
+            if (source !== undefined || ((context.protected || protectedTag.test(token.content))
+                && token.children?.some(child => child.type.startsWith('math_inline')))) {
+                token.children = [];
+                inlineContexts.set(token.children, { html: context.copy(), next: 0 });
+                state.md.inline.parse(token.content, state.md, state.env, token.children);
+            }
+            for (const child of token.children ?? []) {
                 if (child.type === 'html_inline') {
                     context.scan(child.content);
-                } else if (context.protected && (child.type === 'math_inline' || child.type === 'math_inline_block')) {
-                    // Keep Markdown entity and escape processing inside literal HTML.
-                    const close = child.markup === '\\(' ? '\\)' : child.markup === '\\[' ? '\\]' : child.markup;
-                    const literal: Token[] = [];
-                    literalTokens.add(literal);
-                    state.md.inline.parse(child.markup + child.content + close, state.md, state.env, literal);
-                    for (const part of literal) {
-                        part.level += child.level;
-                        children.push(part);
-                    }
-                    continue;
                 }
-                children.push(child);
             }
-            token.children = children;
         }
         if (token.type !== 'html_block') {
             tokens.push(token);

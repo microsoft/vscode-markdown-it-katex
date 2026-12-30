@@ -158,7 +158,9 @@ const md = new MarkdownIt({ html: true }).use(mk, {
   `Mean <span>$x$</span>` allows math. The two HTML options independently enable
   inline and display math in **raw HTML blocks** such as `<div>...</div>`.
   Math is confined to text, skipping attributes, comments, `code`, `pre`,
-  `script`, `style` and `textarea`. The plugin does not sanitize HTML.
+  `script`, `style` and `textarea`. Inside these elements, even bare equations
+  stay literal and Markdown-it still handles inline formatting and escapes.
+  The plugin does not sanitize HTML.
 
 All three options default to `false`.
 
