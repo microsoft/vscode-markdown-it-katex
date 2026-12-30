@@ -174,6 +174,27 @@ tape('bare equations in code leave the closing tag and following math intact', t
 	t.end();
 });
 
+tape('protected HTML runs stateful inline plugins once per reference in document order', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		md.inline.ruler.before('link', 'number_reference', (state, silent) => {
+			if (!state.src.startsWith('[^1]', state.pos)) {
+				return false;
+			}
+			if (!silent) {
+				state.push('text', '', 0).content = `ref-${++state.env.references}`;
+			}
+			state.pos += 4;
+			return true;
+		});
+		const source = 'Run <code>make</code> for $x$.[^1]\n\n<div><code>\n\n$$[^1]$$\n\n$y$</code> [^1]';
+		const output = md.render(source, { references: 0 });
+		t.deepEqual(output.match(/ref-\d+/g), ['ref-1', 'ref-2', 'ref-3']);
+		t.match(output, /\$\$ref-2\$\$\n\n<p>\$y\$<\/code> ref-3/);
+	}
+	t.end();
+});
+
 tape('raw HTML math is limited to text and each option is independent', t => {
 	const parser = options => mdIt({ html: true }).use(mdk, options);
 	const md = parser(htmlOptions);

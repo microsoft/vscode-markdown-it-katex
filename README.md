@@ -159,8 +159,8 @@ const md = new MarkdownIt({ html: true }).use(mk, {
   inline and display math in **raw HTML blocks** such as `<div>...</div>`.
   Math is confined to text, skipping attributes, comments, `code`, `pre`,
   `script`, `style` and `textarea`. Inside these elements, even bare equations
-  stay literal and Markdown-it still handles inline formatting and escapes.
-  The plugin does not sanitize HTML.
+  stay literal. Markdown-it handles inline formatting, escapes and other
+  plugins such as footnotes in a single pass. The plugin does not sanitize HTML.
 
 All three options default to `false`.
 

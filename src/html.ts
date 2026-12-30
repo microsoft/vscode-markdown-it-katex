@@ -13,7 +13,7 @@ type MatchMath = (src: string, pos: number) => {
 const hasHtml = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
-const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number }>();
+const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance: () => void }>();
 
 export function rememberBlockSource(state: StateBlock, token: Token) {
     if (!state.md.options.html || !token.map) {
@@ -32,10 +32,10 @@ export function rememberBlockSource(state: StateBlock, token: Token) {
     }
 }
 
-export function isLiteral(tokens: Token[]): boolean {
+function scanInline(tokens: Token[]) {
     const context = inlineContexts.get(tokens);
     if (!context) {
-        return false;
+        return;
     }
     // Only tags recognized by Markdown-it count, not text in backticks or escapes.
     while (context.next < tokens.length) {
@@ -44,7 +44,21 @@ export function isLiteral(tokens: Token[]): boolean {
             context.html.scan(token.content);
         }
     }
-    return context.html.protected;
+    return context;
+}
+
+export function isLiteral(tokens: Token[]): boolean {
+    return scanInline(tokens)?.html.protected ?? false;
+}
+
+export function finishInline(tokens: Token[]): boolean {
+    const context = scanInline(tokens);
+    if (!context) {
+        return false;
+    }
+    inlineContexts.delete(tokens);
+    context.advance();
+    return true;
 }
 
 // Require tag/attribute syntax, not just angle brackets around a comparison
@@ -64,10 +78,6 @@ class HtmlContext {
 
     get protected(): boolean {
         return !!(this.protectedTags.length || this.until || this.tag);
-    }
-
-    copy(): HtmlContext {
-        return Object.assign(new HtmlContext(), this, { protectedTags: this.protectedTags.slice() });
     }
 
     scan(src: string, text?: (start: number, end: number) => void) {
@@ -152,33 +162,36 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
     const context = new HtmlContext();
     const candidates = options?.enableLatexDelimiters ? /\$|\\(?:\(|\[)/g : /\$/g;
     const tokens: Token[] = [];
-    for (const token of state.tokens) {
-        const source = context.protected && token.type === 'math_block' ? blockSource.get(token) : undefined;
-        if (source !== undefined) {
-            token.content = source;
-            token.type = 'inline';
-            token.tag = token.markup = '';
-        }
-        if (token.type === 'inline') {
-            // Reparse the complete inline source so emphasis can span a literal
-            // formula and closing HTML tags can re-enable math in the same run.
-            if (source !== undefined || ((context.protected || protectedTag.test(token.content))
-                && token.children?.some(child => child.type.startsWith('math_inline')))) {
-                token.children = [];
-                inlineContexts.set(token.children, { html: context.copy(), next: 0 });
-                state.md.inline.parse(token.content, state.md, state.env, token.children);
+    let next = 0;
+
+    // Pause at each inline run. Markdown-it parses it once, then finishInline
+    // picks up any trailing tags before we prepare the next block.
+    function advance() {
+        while (next < state.tokens.length) {
+            const token = state.tokens[next++];
+            if (token.type === 'html_block') {
+                appendHtml(token);
+                continue;
             }
-            for (const child of token.children ?? []) {
-                if (child.type === 'html_inline') {
-                    context.scan(child.content);
+            tokens.push(token);
+            if (context.protected && token.type === 'math_block') {
+                const source = blockSource.get(token);
+                if (source !== undefined) {
+                    token.content = source;
+                    token.type = 'inline';
+                    token.tag = token.markup = '';
+                    token.children = [];
                 }
             }
+            if (token.type === 'inline' && token.children) {
+                inlineContexts.set(token.children, { html: context, next: 0, advance });
+                return;
+            }
         }
-        if (token.type !== 'html_block') {
-            tokens.push(token);
-            continue;
-        }
+        state.tokens = tokens;
+    }
 
+    function appendHtml(token: Token) {
         const src = token.content;
         let offset = 0;
         const pushHtml = (end: number) => {
@@ -219,5 +232,5 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
             tokens.push(token);
         }
     }
-    state.tokens = tokens;
+    advance();
 }

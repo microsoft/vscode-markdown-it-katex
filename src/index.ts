@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { containsHtml, handleMathInHtml, isLiteral, rememberBlockSource } from './html';
+import { containsHtml, finishInline, handleMathInHtml, isLiteral, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -387,7 +387,9 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
         return possible && listDisplay(state, start, end, latex);
     });
 
-    md.core.ruler.after('inline', 'math_in_html', state => handleMathInHtml(state, options, matchMath));
+    md.core.ruler.before('inline', 'math_in_html', state => handleMathInHtml(state, options, matchMath));
+    // Finish scanning HTML before delimiter post-processing merges or moves tokens.
+    md.inline.ruler2.before('balance_pairs', 'math_end_inline', state => finishInline(state.tokens));
     // #endregion
 
     // #region Rendering
