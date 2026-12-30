@@ -1,4 +1,5 @@
 import type StateCore from 'markdown-it/lib/rules_core/state_core';
+import type StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
 
@@ -8,6 +9,20 @@ type MatchMath = (src: string, pos: number) => {
     display: boolean;
     end: number;
 } | undefined;
+
+const containerSource = new WeakMap<Token, string>();
+const literalTokens = new WeakSet<Token[]>();
+
+export function rememberContainerSource(state: StateBlock, token: Token) {
+    // Only during block parsing are the quote/list prefixes stripped by getLines.
+    if (state.md.options.html && state.level > 0 && token.map) {
+        containerSource.set(token, state.getLines(token.map[0], token.map[1], state.blkIndent, false).trim());
+    }
+}
+
+export function isLiteral(tokens: Token[]): boolean {
+    return literalTokens.has(tokens);
+}
 
 // Require tag/attribute syntax, not just angle brackets around a comparison
 // such as P(X<a | Y>b). A single bracketed variable is also common in TeX.
@@ -109,23 +124,35 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
     let lines: string[] | undefined;
     for (const token of state.tokens) {
         if (context.protected && token.type === 'math_block' && token.map) {
-            lines ??= state.src.split('\n');
-            token.type = 'text';
+            // A display's closing line may also close the protected element.
+            // Recover the inline HTML tokens so subsequent math is not suppressed.
+            token.content = containerSource.get(token)
+                ?? (lines ??= state.src.split('\n')).slice(...token.map).join('\n').trim();
+            token.type = 'inline';
             token.tag = token.markup = '';
-            token.content = lines.slice(...token.map).join('\n') + '\n';
+            token.children = [];
+            state.md.inline.parse(token.content, state.md, state.env, token.children);
         }
         if (token.type === 'inline' && token.children) {
+            const children: Token[] = [];
             for (const child of token.children) {
                 if (child.type === 'html_inline') {
                     context.scan(child.content);
                 } else if (context.protected && (child.type === 'math_inline' || child.type === 'math_inline_block')) {
+                    // Keep Markdown entity and escape processing inside literal HTML.
                     const close = child.markup === '\\(' ? '\\)' : child.markup === '\\[' ? '\\]' : child.markup;
-                    child.content = child.markup + child.content + close;
-                    child.type = 'text';
-                    child.tag = child.markup = '';
-                    child.block = false;
+                    const literal: Token[] = [];
+                    literalTokens.add(literal);
+                    state.md.inline.parse(child.markup + child.content + close, state.md, state.env, literal);
+                    for (const part of literal) {
+                        part.level += child.level;
+                        children.push(part);
+                    }
+                    continue;
                 }
+                children.push(child);
             }
+            token.children = children;
         }
         if (token.type !== 'html_block') {
             tokens.push(token);

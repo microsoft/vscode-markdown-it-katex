@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { containsHtml, handleMathInHtml } from './html';
+import { containsHtml, handleMathInHtml, isLiteral, rememberContainerSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -80,6 +80,9 @@ function matchMath(src: string, pos: number) {
 }
 
 function inlineMath(state: StateInline, silent: boolean): boolean {
+    if (isLiteral(state.tokens)) {
+        return false;
+    }
     const match = matchMath(state.src, state.pos);
     if (!match) {
         if (state.src[state.pos] !== '$') {
@@ -174,6 +177,7 @@ function pushDisplay(state: StateBlock, start: number, display: NonNullable<Retu
     token.content = display.content;
     token.map = [start, display.next];
     token.markup = display.markup;
+    rememberContainerSource(state, token);
     state.line = display.next;
 }
 
@@ -275,6 +279,7 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
     token.content = (state.getLines(start, next, state.tShift[start], true) + (lastLine ?? '')).trim()
     token.map = [start, state.line];
     token.markup = '$$';
+    rememberContainerSource(state, token);
     return true;
 }
 

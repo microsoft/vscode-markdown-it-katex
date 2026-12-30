@@ -145,6 +145,22 @@ tape('inline formatting permits math without consuming markup or code', t => {
 	t.end();
 });
 
+tape('protected content retains Markdown escapes, entities and HTML boundaries', t => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const text of ['before <code>$a &amp; b$</code>', '<code>$a \\* b$</code>', '<code>\\(x\\)</code>']) {
+			t.equal(md.render(text), plain.render(text));
+		}
+		const quoted = '> <div><code>\n>\n> $$x$$\n>\n> </code></div>';
+		t.match(md.render(quoted), /<code>\s*\$\$x\$\$/);
+		const closing = '<div><code>\n\n$$\nx\n$$ </code></div>\n\n$y$';
+		t.match(md.render(closing), /\$\$ <\/code><\/div>/);
+		t.deepEqual(math(md, closing), [['math_inline', 'y']]);
+	}
+	t.end();
+});
+
 tape('raw HTML math is limited to text and each option is independent', t => {
 	const parser = options => mdIt({ html: true }).use(mdk, options);
 	const md = parser(htmlOptions);
