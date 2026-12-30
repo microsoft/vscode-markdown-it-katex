@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { handleMathInHtml } from './html';
+import { containsHtml, handleMathInHtml } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -13,9 +13,11 @@ function isEscaped(src: string, pos: number): boolean {
     return (pos - i) % 2 === 1;
 }
 
+const nestedOpener = -2;
+
 function findClosing(src: string, start: number, open: string, close: string): number {
     if (open === close) {
-        for (let i = src.indexOf(close, start); i !== -1; i = src.indexOf(close, i + close.length)) {
+        for (let i = src.indexOf(close, start); i !== -1; i = src.indexOf(close, i + 1)) {
             if (!isEscaped(src, i)) {
                 return i;
             }
@@ -27,7 +29,7 @@ function findClosing(src: string, start: number, open: string, close: string): n
                 return i;
             }
             if (src[i + 1] === open[1]) {
-                break;
+                return nestedOpener;
             }
         }
     }
@@ -35,7 +37,7 @@ function findClosing(src: string, start: number, open: string, close: string): n
 }
 
 // Avoid pairing jQuery calls and shell variables without excluding $(x)$ or $.5$.
-const programmingDollar = /\$(?:\.[a-zA-Z_]|\(\s*["'#]|#\w)/y;
+const programmingDollar = /\$(?:\.[a-zA-Z_]|\(\s*["'#]|#)/y;
 
 function matchMath(src: string, pos: number) {
     const dollar = src[pos] === '$';
@@ -63,7 +65,9 @@ function matchMath(src: string, pos: number) {
     }
     const end = match + close.length;
     if (dollar) {
-        const invalidClose = display ? src[match - 1] === '$' : end < src.length && /\w/.test(src[end]);
+        const invalidClose = display
+            ? src[match - 1] === '$' && !isEscaped(src, match - 1)
+            : end < src.length && /\w/.test(src[end]);
         if (src[end] === '$' || invalidClose) {
             return;
         }
@@ -91,12 +95,11 @@ function inlineMath(state: StateInline, silent: boolean): boolean {
         return false;
     }
     // Never consume an HTML tag as part of a formula, including a closing tag.
-    if (state.md.options.html && /<(?:[!?]|\/?[a-z][\w-]*(?:\s[^<>]*)?\/?>)/i.test(match.content)) {
+    if (state.md.options.html && containsHtml(match.content)) {
         return false;
     }
     if (!silent) {
-        const token = state.push(match.display ? 'math_block' : 'math_inline', 'math', 0);
-        token.block = match.display;
+        const token = state.push(match.display ? 'math_inline_block' : 'math_inline', 'math', 0);
         token.markup = match.markup;
         token.content = match.content;
     }
@@ -114,6 +117,9 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     const close = bracket ? '\\]' : '$$';
     const first = state.src.slice(pos + 2, state.eMarks[start]);
     const match = findClosing(first, 0, markup, close);
+    if (match === nestedOpener) {
+        return;
+    }
     if (match !== -1) {
         // Prose or another formula after the closer belongs to the inline parser.
         if (first.slice(match + 2).trim()) {
@@ -134,6 +140,9 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
         }
         const line = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
         const index = findClosing(line, 0, markup, close);
+        if (index === nestedOpener) {
+            return;
+        }
         if (index !== -1) {
             if (bracket && line.slice(index + 2).trim()) {
                 return;
@@ -141,9 +150,11 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
             last = line.slice(0, index);
             break;
         }
-        if (bracket && line.includes(markup)) {
-            return;
-        }
+    }
+    // A list or blockquote can end immediately before an outdented closer.
+    // Consume only that delimiter, never the next unrelated line.
+    if (last === undefined && state.src.slice(state.bMarks[next], state.eMarks[next]).trim() === close) {
+        last = '';
     }
     if (last === undefined && (bracket || continuation)) {
         return;
@@ -169,7 +180,7 @@ function pushDisplay(state: StateBlock, start: number, display: NonNullable<Retu
 // An unindented display directly following list prose would end the list before
 // the block parser could consume it. Keep the whole display in the current item.
 function listDisplay(state: StateBlock, start: number, end: number, latex: boolean): boolean {
-    if (state.listIndent < 0 || start + 1 >= end) {
+    if (start + 1 >= end) {
         return false;
     }
     const terminators = state.md.block.ruler.getRules('paragraph');
@@ -185,7 +196,7 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
                     do {
                         pushDisplay(state, line, display);
                         line = state.line;
-                        display = line < end && state.sCount[line] >= state.listIndent
+                        display = line < end && state.sCount[line] >= state.listIndent && state.sCount[line] < state.blkIndent
                             ? readDisplay(state, line, end, latex, true) : undefined;
                     } while (display);
                     return true;
@@ -396,14 +407,14 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
         return katexInline(sanitized);
     };
 
-    const katexBlockRenderer = (latex: string) => {
+    const katexBlockRenderer = (latex: string, tag: 'p' | 'span' = 'p') => {
         try {
-            return `<p class="katex-block">${katex.renderToString(latex, { ...options, displayMode: true })}</p>`;
+            return `<${tag} class="katex-block">${katex.renderToString(latex, { ...options, displayMode: true })}</${tag}>`;
         } catch (error) {
             if (options?.throwOnError) {
                 console.log(error);
             }
-            return `<p class="katex-block katex-error" title="${escapeHtml(latex)}">${escapeHtml(error + '')}</p>`;
+            return `<${tag} class="katex-block katex-error" title="${escapeHtml(latex)}">${escapeHtml(error + '')}</${tag}>`;
         }
     }
 
@@ -412,7 +423,7 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
     }
 
     md.renderer.rules.math_inline = inlineRenderer;
-    md.renderer.rules.math_inline_block = blockRenderer;
+    md.renderer.rules.math_inline_block = (tokens, idx) => katexBlockRenderer(tokens[idx].content, 'span');
     md.renderer.rules.math_inline_bare_block = blockRenderer;
     md.renderer.rules.math_block = blockRenderer;
 

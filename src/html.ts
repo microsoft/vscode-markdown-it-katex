@@ -9,6 +9,13 @@ type MatchMath = (src: string, pos: number) => {
     end: number;
 } | undefined;
 
+// Require tag/attribute syntax, not just angle brackets around a comparison
+// such as P(X<a | Y>b). A single bracketed variable is also common in TeX.
+export function containsHtml(content: string): boolean {
+    return content.includes('<') && !/^<[a-z]>$/i.test(content)
+        && /<(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/i.test(content);
+}
+
 // Markdown can split one HTML element into several blocks at blank lines.
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
@@ -111,7 +118,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
             for (const child of token.children) {
                 if (child.type === 'html_inline') {
                     context.scan(child.content);
-                } else if (context.protected && (child.type === 'math_inline' || child.type === 'math_block')) {
+                } else if (context.protected && (child.type === 'math_inline' || child.type === 'math_inline_block')) {
                     const close = child.markup === '\\(' ? '\\)' : child.markup === '\\[' ? '\\]' : child.markup;
                     child.content = child.markup + child.content + close;
                     child.type = 'text';
@@ -150,7 +157,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     continue;
                 }
                 pushHtml(start + candidate.index);
-                const part = new state.Token(math.display ? 'math_block' : 'math_inline', 'math', 0);
+                const part = new state.Token(math.display ? 'math_inline_block' : 'math_inline', 'math', 0);
                 part.level = token.level;
                 part.block = true;
                 part.markup = math.markup;
