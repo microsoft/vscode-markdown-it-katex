@@ -99,6 +99,15 @@ tape('displays immediately after list prose stay in their item', t => {
 	t.end();
 });
 
+tape('lazy blockquote continuations keep the display in the quote and following prose outside', t => {
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	const expected = md.render('> $$x$$\n\nafter');
+	for (const display of ['> $$\nx\n$$', '> $$\nx\n> $$', '> \\[\nx\n> \\]']) {
+		t.equal(md.render(`${display}\n\nafter`), expected, display);
+	}
+	t.end();
+});
+
 tape('programming dollars stay literal without breaking valid math', t => {
 	const md = mdIt().use(mdk);
 	const table = '| Example |\n| --- |\n| $.getJSON, $.ajax |\n| $("#a") / $("#b") |\n| $( "#a" ) / $( "#b" ) |';

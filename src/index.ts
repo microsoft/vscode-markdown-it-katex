@@ -138,7 +138,8 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     let next = start + 1;
     let last: string | undefined;
     for (; next < end; next++) {
-        if (!state.isEmpty(next) && state.sCount[next] < indent) {
+        // Markdown-it marks lazy blockquote continuations with negative indentation.
+        if (!state.isEmpty(next) && state.sCount[next] >= 0 && state.sCount[next] < indent) {
             break;
         }
         const line = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
