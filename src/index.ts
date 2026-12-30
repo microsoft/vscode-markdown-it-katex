@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { containsHtml, finishInline, handleMathInHtml, isLiteral, rememberBlockSource } from './html';
+import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, isLiteral, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -134,6 +134,10 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
         }
         return { markup, next: start + 1, content: content ? content + '\n' : '' };
     }
+    // Do not let a literal opener inside HTML consume blocks beyond its closing tag.
+    if (closesProtectedHtml(state, first)) {
+        return;
+    }
     const indent = continuation ? state.listIndent : state.blkIndent;
     let next = start + 1;
     let last: string | undefined;
@@ -153,6 +157,9 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
             }
             last = line.slice(0, index);
             break;
+        }
+        if (closesProtectedHtml(state, line)) {
+            return;
         }
     }
     // A list or blockquote can end immediately before an outdented closer.

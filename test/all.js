@@ -183,6 +183,18 @@ tape('bare equations in code leave the closing tag and following math intact', t
 	t.end();
 });
 
+tape('unmatched displays in protected HTML do not consume later Markdown blocks', t => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<div><code>\n\n$$\nliteral\n\n</code></div>\n\n# heading';
+		t.equal(md.render(source), plain.render(source));
+		t.equal(md.render(`${source}\n\n$$y$$`), plain.render(source) + md.render('$$y$$'));
+		t.deepEqual(math(md, '<code>example</code> and `<code>`\n\n$$\n\\text{</code>}\n$$'), [['math_block', '\\text{</code>}']]);
+	}
+	t.end();
+});
+
 tape('protected HTML runs stateful inline plugins once per reference in document order', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);
@@ -201,6 +213,16 @@ tape('protected HTML runs stateful inline plugins once per reference in document
 		t.deepEqual(output.match(/ref-\d+/g), ['ref-1', 'ref-2', 'ref-3']);
 		t.match(output, /\$\$ref-2\$\$\n\n<p>\$y\$<\/code> ref-3/);
 	}
+	t.end();
+});
+
+tape('only quotes starting an HTML attribute value protect its contents', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const attribute of [`title=it's`, `data-"name=value`, `title=a="b`]) {
+		t.deepEqual(math(md, `<div ${attribute}>literal</div>\n\n$x$`), [['math_inline', 'x']]);
+	}
+	t.deepEqual(math(md, `<div title = 'a > $x$'> $y$</div>`), [['math_inline', 'y']]);
+	t.deepEqual(math(md, `<div title=\n\n"a > $x$"> $y$</div>\n\n$z$`), [['math_inline', 'y'], ['math_inline', 'z']]);
 	t.end();
 });
 

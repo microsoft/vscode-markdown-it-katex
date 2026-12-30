@@ -13,7 +13,44 @@ type MatchMath = (src: string, pos: number) => {
 const hasHtml = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
+const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance: () => void }>();
+
+export function closesProtectedHtml(state: StateBlock, line: string): boolean {
+    if (!state.md.options.html || !line.includes('</') || !/<\/(?:code|pre|script|style|textarea)\s*>/i.test(line)) {
+        return false;
+    }
+    // Check earlier blocks only at a potential boundary. A closing tag written
+    // in ordinary TeX (e.g. \text{</code>}) must not terminate a display.
+    let context = blockContexts.get(state);
+    if (!context) {
+        context = { html: new HtmlContext(), next: 0 };
+        blockContexts.set(state, context);
+    }
+    while (context.next < state.tokens.length) {
+        const token = state.tokens[context.next++];
+        if (token.type === 'html_block') {
+            context.html.scan(token.content);
+        } else if (token.type === 'inline' && token.content.includes('<')) {
+            // Use silent token boundaries so escaped tags and code spans don't
+            // open an element, without running stateful inline plugins twice.
+            const inline = new state.md.inline.State(token.content, state.md, state.env, []);
+            while (inline.pos < inline.posMax) {
+                const start = inline.pos;
+                state.md.inline.skipToken(inline);
+                if (inline.src[start] === '<' && inline.pos > start + 1) {
+                    context.html.scan(inline.src.slice(start, inline.pos));
+                }
+            }
+        } else if (context.html.protected && token.type === 'math_block') {
+            const source = blockSource.get(token);
+            if (source !== undefined) {
+                context.html.scan(source);
+            }
+        }
+    }
+    return context.html.protected;
+}
 
 export function rememberBlockSource(state: StateBlock, token: Token) {
     if (!state.md.options.html || !token.map) {
@@ -75,9 +112,39 @@ class HtmlContext {
     private until = '';
     private tag = '';
     private quote = '';
+    private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
     get protected(): boolean {
         return !!(this.protectedTags.length || this.until || this.tag);
+    }
+
+    continueTag(src: string, pos: number): number {
+        while (this.tag && pos < src.length) {
+            const char = src[pos++];
+            if (this.quote) {
+                if (char === this.quote) {
+                    this.quote = '';
+                }
+            } else if (char === '>') {
+                if (this.tag === '/' + this.protectedTags.at(-1)) {
+                    this.protectedTags.pop();
+                } else if (/^(code|pre|script|style|textarea)$/.test(this.tag)) {
+                    this.protectedTags.push(this.tag);
+                }
+                this.tag = '';
+                this.attribute = 'name';
+            } else if ((this.attribute === 'beforeValue' || this.tag === '!') && (char === '"' || char === "'")) {
+                this.quote = char;
+                this.attribute = 'name';
+            } else if (this.attribute === 'name' && char === '=') {
+                this.attribute = 'beforeValue';
+            } else if (this.attribute === 'beforeValue' && !/\s/.test(char)) {
+                this.attribute = 'unquoted';
+            } else if (this.attribute === 'unquoted' && /\s/.test(char)) {
+                this.attribute = 'name';
+            }
+        }
+        return pos;
     }
 
     scan(src: string, text?: (start: number, end: number) => void) {
@@ -92,25 +159,7 @@ class HtmlContext {
                 pos = end + this.until.length;
                 this.until = '';
             } else if (this.tag) {
-                for (; pos < src.length; pos++) {
-                    const char = src[pos];
-                    if (this.quote) {
-                        if (char === this.quote) {
-                            this.quote = '';
-                        }
-                    } else if (char === '"' || char === "'") {
-                        this.quote = char;
-                    } else if (char === '>') {
-                        if (this.tag === '/' + this.protectedTags.at(-1)) {
-                            this.protectedTags.pop();
-                        } else if (/^(code|pre|script|style|textarea)$/.test(this.tag)) {
-                            this.protectedTags.push(this.tag);
-                        }
-                        this.tag = '';
-                        pos++;
-                        break;
-                    }
-                }
+                pos = this.continueTag(src, pos);
             } else {
                 const top = this.protectedTags.at(-1);
                 if (top === 'script' || top === 'style' || top === 'textarea') {
@@ -184,6 +233,14 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 }
             }
             if (token.type === 'inline' && token.children) {
+                // A blank line can split a raw tag before its value or closing quote.
+                const end = context.continueTag(token.content, 0);
+                if (end) {
+                    const prefix = new state.Token('text', '', 0);
+                    prefix.content = token.content.slice(0, end);
+                    token.children.push(prefix);
+                    token.content = token.content.slice(end);
+                }
                 inlineContexts.set(token.children, { html: context, next: 0, advance });
                 return;
             }
