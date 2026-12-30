@@ -4,14 +4,32 @@
     "description": "Markdown-it plugin that provides VS Code's KaTeX support",
     "main": "dist/index.js",
     "types": "types.d.ts",
+    "exports": {
+        ".": {
+            "import": {
+                "types": "./types.d.mts",
+                "default": "./index.mjs"
+            },
+            "require": {
+                "types": "./types.d.ts",
+                "default": "./dist/index.js"
+            }
+        },
+        "./dist/index": "./dist/index.js",
+        "./dist/index.js": "./dist/index.js",
+        "./package.json": "./package.json"
+    },
     "files": [
         "dist/index.js",
+        "dist/html.js",
+        "index.mjs",
+        "types.d.mts",
         "types.d.ts"
     ],
     "scripts": {
         "compile": "tsc -p .",
         "watch": "tsc -p . -watch",
-        "test": "node test/all.js",
+        "test": "node test/all.js && tsc --noEmit --strict --module Node16 --target ES2022 test/exports.mts",
         "test-render": "node test/test-render.js test/test.md > test/out.html"
     },
     "engines": {

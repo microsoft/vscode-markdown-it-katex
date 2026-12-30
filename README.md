@@ -35,17 +35,28 @@ Install the plugin
 npm install @vscode/markdown-it-katex
 ```
 
-Use it in your javascript
+Use it with ES modules or TypeScript:
+
+```javascript
+import MarkdownIt from "markdown-it";
+import mk from "@vscode/markdown-it-katex";
+
+const md = new MarkdownIt().use(mk);
+```
+
+Or with CommonJS:
 
 ```javascript
 const md = require("markdown-it")();
-const mk = require("@vscode/markdown-it-katex").default;
+const mk = require("@vscode/markdown-it-katex");
 
 md.use(mk);
 
 // double backslash is required for javascript strings, but not html input
 const result = md.render("# Math Rulez! \n  $\\sqrt{3x-1}+(1+x)^2$");
 ```
+
+Existing `require("@vscode/markdown-it-katex").default` calls also work.
 
 Include the KaTeX stylesheet in your html:
 
@@ -111,7 +122,7 @@ import "katex/contrib/mhchem";
 import "katex/contrib/copy-tex";
 
 const md = new MarkdownIt();
-md.use(mk.default, { katex });
+md.use(mk, { katex });
 
 const result = md.render("# Math Rulez! \n  $\\sqrt{3x-1}+(1+x)^2$");
 const chemResult = md.render("$\\ce{Hg^2+ ->[I-] HgI2 ->[I-] [Hg^{II}I4]^2-}$");
@@ -121,14 +132,35 @@ console.log(chemResult);
 
 ## Syntax
 
-Math parsing in markdown is designed to agree with the conventions set by pandoc:
+Inline math accepts spaces inside the delimiters (`$ x $`) and optional backticks
+(`` $`x`$ ``). Dollar signs in prices such as `$20,000 and $30,000` and common
+jQuery expressions like `$.get`, `$("#id")` are not math. Escape a literal dollar
+sign as `\$` or put code in backticks to avoid ambiguity.
 
-    Anything between two $ characters will be treated as TeX math. The opening $ must
-    have a non-space character immediately to its right, while the closing $ must
-    have a non-space character immediately to its left, and must not be followed
-    immediately by a digit. Thus, $20,000 and $30,000 won’t parse as math. If for some
-    reason you need to enclose text in literal $ characters, backslash-escape them and
-    they won’t be treated as math delimiters.
+A display formula on the line immediately after list item text stays in that item.
+Leave a blank line before an unindented `$$` block to put it outside the list.
+Text following a same-line closing `$$` stays in the paragraph.
+
+### Optional delimiters and HTML
+
+```javascript
+const md = new MarkdownIt({ html: true }).use(mk, {
+  enableLatexDelimiters: true,
+  enableMathInlineInHtml: true,
+  enableMathBlockInHtml: true
+});
+```
+
+- `enableLatexDelimiters` recognizes `\(x\)` as inline math and `\[x\]` as
+  display math, including multiline displays. By default Markdown treats the
+  backslashes as escapes. Code spans and fenced code keep their normal behavior.
+- With Markdown-it's `html` enabled, ordinary inline formatting such as
+  `Mean <span>$x$</span>` allows math. The two HTML options independently enable
+  inline and display math in **raw HTML blocks** such as `<div>...</div>`.
+  Math is confined to text, skipping attributes, comments, `code`, `pre`,
+  `script`, `style` and `textarea`. The plugin does not sanitize HTML.
+
+All three options default to `false`.
 
 ## Math Syntax Support
 

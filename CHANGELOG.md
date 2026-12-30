@@ -1,6 +1,11 @@
 # Changelog
 
 # Unreleased
+- Added ESM and CommonJS entry points with matching TypeScript declarations. Pass the default import or `require()` result directly to `md.use()`. Existing `require(...).default` calls still work.
+- Added opt-in `enableLatexDelimiters` support for `\(...\)` and `\[...\]`.
+- Fixed display math swallowing trailing prose and restarting lists after a single newline.
+- Avoided interpreting common jQuery expressions and shell `$#` variables as inline math.
+- Fixed math inside inline formatting tags. Raw HTML math now follows Markdown delimiter rules, skips markup and protected elements, and avoids repeated scans of long blocks.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.
 
 # 1.1.2 — July 7, 2025

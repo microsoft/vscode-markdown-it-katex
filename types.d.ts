@@ -1,7 +1,12 @@
-import type MarkdownIt from 'markdown-it';
-import Katex from "katex"
+import type MarkdownIt = require('markdown-it');
+import type Katex from 'katex';
 
-export interface MarkdownKatexOptions {
+interface MarkdownKatexOptions {
+    /**
+     * Recognize `\(...\)` inline and `\[...\]` display math instead of Markdown escapes.
+     */
+    readonly enableLatexDelimiters?: boolean;
+
     /**
      * Enable rendering of bare `\begin` `\end` blocks without `$$` delimiters.
      */
@@ -39,4 +44,10 @@ export interface MarkdownKatexOptions {
     katex?: typeof Katex
 }
 
-export default function (md: MarkdownIt, options?: MarkdownKatexOptions): MarkdownIt;
+declare function markdownItKatex(md: MarkdownIt, options?: MarkdownKatexOptions): MarkdownIt;
+
+declare namespace markdownItKatex {
+    export { markdownItKatex as default, MarkdownKatexOptions };
+}
+
+export = markdownItKatex;

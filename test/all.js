@@ -1,8 +1,15 @@
 const path = require('path');
 const tape = require('tape');
 const testLoad = require('markdown-it-testgen').load;
-const mdk = require('../dist/index').default;
+const mdk = require('@vscode/markdown-it-katex');
 const mdIt = require('markdown-it');
+
+tape('ESM and CommonJS expose the same callable plugin', async t => {
+	const { default: plugin } = await import('@vscode/markdown-it-katex');
+	t.equal(plugin, mdk);
+	t.equal(mdk.default, mdk);
+	t.match(mdIt().use(plugin).render('$a$'), /class="katex"/);
+});
 
 /**
  * @param {string} fixturePath
@@ -52,3 +59,101 @@ runTest(path.join(__dirname, 'fixtures', 'bare.txt'), mdIt().use(mdk, { enableBa
 runTest(path.join(__dirname, 'fixtures', 'math-in-html.txt'), mdIt({ html: true }).use(mdk, { enableMathBlockInHtml: true, enableMathInlineInHtml: true }));
 
 runTest(path.join(__dirname, 'fixtures', 'fence.txt'), mdIt({ html: true }).use(mdk, { enableFencedBlocks: true }));
+
+function math(md, source) {
+	return md.parse(source, {}).flatMap(t => t.children ?? t)
+		.filter(t => t.type === 'math_inline' || t.type === 'math_block')
+		.map(t => [t.type, t.content.trim()]);
+}
+
+tape('display math respects the first unescaped closing pair on the opening line', t => {
+	const md = mdIt().use(mdk);
+	const tokens = md.parse('$$x$$ trailing text\n\n$$y$$', {});
+	t.deepEqual(tokens.map(t => t.type), ['paragraph_open', 'inline', 'paragraph_close', 'math_block']);
+	t.deepEqual(tokens[1].children.map(t => t.content), ['x', ' trailing text']);
+	t.equal(tokens[3].content.trim(), 'y');
+	t.deepEqual(md.parse('$$x$$  \t\n\n$$y$$', {}).map(t => t.map), [[0, 1], [2, 3]]);
+	t.deepEqual(math(md, '$$\\verb|\\$$| + 1\n+ 2\n$$'), [['math_block', '\\verb|\\$$| + 1\n+ 2']]);
+	t.deepEqual(math(md, '$$x$$\n\n$$\ny\n+ z$$ {#eq-1}'), [['math_block', 'x'], ['math_block', 'y\n+ z']]);
+	t.end();
+});
+
+tape('displays immediately after list prose stay in their item', t => {
+	const md = mdIt().use(mdk);
+	for (const display of ['$$x$$', '$$\n- x\n+ y\n$$', '$$\n   x\n   $$', '$$x$$\n$$y$$']) {
+		const tokens = md.parse(`1. first\n${display}\n\n1. second`, {});
+		t.equal(tokens.filter(t => t.type === 'ordered_list_open').length, 1, display);
+		t.equal(tokens.filter(t => t.type === 'list_item_open').length, 2);
+		t.equal(tokens.find(t => t.type === 'math_block').level, 2);
+	}
+	t.equal(md.parse('- outer\n  - inner\n  $$x$$\n  - next\n- end', {}).find(t => t.type === 'math_block').level, 4);
+	t.equal(md.parse('1. first\n\n$$x$$\n\n2. second', {}).find(t => t.type === 'math_block').level, 0);
+	t.deepEqual(math(md, 'Text\n$$\nx\n\n+ y\n$$'), [['math_block', 'x\n\n+ y']]);
+	t.end();
+});
+
+tape('programming dollars stay literal without breaking valid math', t => {
+	const md = mdIt().use(mdk);
+	const table = '| Example |\n| --- |\n| $.getJSON, $.ajax |\n| $("#a") / $("#b") |\n| $( "#a" ) / $( "#b" ) |';
+	t.equal(md.render(table), mdIt().render(table));
+	t.deepEqual(math(md, '$#first, $#second; $(x+1)$, $.5$, $ x $'), [
+		['math_inline', '(x+1)'], ['math_inline', '.5'], ['math_inline', 'x']
+	]);
+	t.end();
+});
+
+tape('LaTeX delimiters are opt-in and reuse the existing renderers', t => {
+	const plain = mdIt().use(mdk);
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	const inline = String.raw`The result is \(x^2\), then \[y\].`;
+	t.equal(plain.render(inline), mdIt().render(inline));
+	t.equal(md.render(inline), plain.render('The result is $x^2$, then $$y$$.'));
+	t.equal(md.render('\\[\nx\n+ y\n\\]'), plain.render('$$\nx\n+ y\n$$'));
+	t.equal(md.render('1. text\n\\[x\\]\n2. more'), plain.render('1. text\n$$x$$\n2. more'));
+	for (const text of [String.raw`\\(x\\)`, String.raw`\( \)`, '\\[x', '\\(x', '`\\(x\\)`', '```\n\\[x\\]\n```']) {
+		t.equal(md.render(text), mdIt().render(text), text);
+	}
+	t.deepEqual(math(md, String.raw`\(x\\)y\) then \(z\)`), [['math_inline', 'x\\\\)y'], ['math_inline', 'z']]);
+	t.end();
+});
+
+const htmlOptions = { enableMathBlockInHtml: true, enableMathInlineInHtml: true, enableLatexDelimiters: true };
+
+tape('inline formatting permits math without consuming markup or code', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const input = 'Mean <font color="#f48fb1"> $x_k = m(u_k)$ nonlinear </font>';
+		t.deepEqual(math(md, input), [['math_inline', 'x_k = m(u_k)']]);
+		t.deepEqual(math(md, '- ' + input), [['math_inline', 'x_k = m(u_k)']]);
+		t.deepEqual(math(md, '<span>$x</span> and $y$'), [['math_inline', 'y']]);
+		t.deepEqual(math(md, '<code><em>$x$</em> $$y$$ \\(z\\)</code> `${a}`'), []);
+		t.deepEqual(math(md, '`<code>` <span>$a<b$</span>'), [['math_inline', 'a<b']]);
+	}
+	t.end();
+});
+
+tape('raw HTML math is limited to text and each option is independent', t => {
+	const parser = options => mdIt({ html: true }).use(mdk, options);
+	const md = parser(htmlOptions);
+	const source = '<p>$x$ $$y$$ \\(z\\) \\[w\\]</p>';
+	t.deepEqual(math(parser({}), source), []);
+	t.deepEqual(math(parser({ enableMathBlockInHtml: true }), source), [['math_block', 'y']]);
+	t.deepEqual(math(parser({ enableMathInlineInHtml: true }), source), [['math_inline', 'x']]);
+	t.deepEqual(math(md, source), [['math_inline', 'x'], ['math_block', 'y'], ['math_inline', 'z'], ['math_block', 'w']]);
+	for (const literal of [
+		'<p>It costs $5 today and $10</p>', '<p>\\$x$</p>', '<p>$.get, $.ajax</p>',
+		'<p>$x</p><p>y$</p>', '<div><i title="> $x$">none</i></div>',
+		'<!-- $x$ -->', '<!DOCTYPE html SYSTEM "$x$">', '<?data $x$?>', '<![CDATA[$x$]]>',
+		'<div><code title="</code> $x$">literal</code></div>',
+		'<div><code><code>$x$</code><!-- </code> -->$y$</code></div>',
+		'<pre><span>$$x$$</span></pre>', '<script>if (a < b) { $x$ }</script>',
+		'<style>$x$</style>', '<textarea>\\(x\\)</textarea>'
+	]) {
+		t.equal(md.render(literal), mdIt({ html: true }).render(literal), literal);
+	}
+	t.deepEqual(math(md, '<p>$a < b$ then $x$</p>'), [['math_inline', 'a < b'], ['math_inline', 'x']]);
+	const split = '<div><code>\n\n<span>\n$x$\n</span>\n\n$y$\n\n$$z$$\n\n</code></div>\n\n<p>$w$</p>';
+	t.deepEqual(math(md, split), [['math_inline', 'w']]);
+	t.deepEqual(math(md, '<p>$x$</p>'), [['math_inline', 'x']]);
+	t.end();
+});

@@ -1,218 +1,204 @@
 import localKatex from 'katex';
 import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
-import type StateCore from 'markdown-it/lib/rules_core/state_core';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
-import { MarkdownKatexOptions } from '../types';
+import type { MarkdownKatexOptions } from '../types';
+import { handleMathInHtml } from './html';
 
-/**
- * Test if potential opening or closing delimiter
- */
-function isValidInlineDelim(state: StateInline, pos: number): { can_open: boolean; can_close: boolean; } {
-    const prevChar = state.src[pos - 1];
-    const char = state.src[pos];
-    const nextChar = state.src[pos + 1];
-
-    if (char !== '$') {
-        return { can_open: false, can_close: false };
+function isEscaped(src: string, pos: number): boolean {
+    let i = pos;
+    while (src[i - 1] === '\\') {
+        i--;
     }
-
-    let canOpen = false;
-    let canClose = false;
-    if (prevChar !== '$' && prevChar !== '\\' && (
-        prevChar === undefined || isWhitespace(prevChar) || !isWordCharacterOrNumber(prevChar)
-    )) {
-        canOpen = true;
-    }
-
-    if (nextChar !== '$' && (
-        nextChar == undefined || isWhitespace(nextChar) || !isWordCharacterOrNumber(nextChar))
-    ) {
-        canClose = true;
-    }
-
-    return { can_open: canOpen, can_close: canClose };
+    return (pos - i) % 2 === 1;
 }
 
-function isWhitespace(char: string): boolean {
-    return /^\s$/u.test(char);
-}
-
-function isWordCharacterOrNumber(char: string): boolean {
-    return /^[\w\d]$/u.test(char);
-}
-
-function isValidBlockDelim(state: StateInline, pos: number): { readonly can_open: boolean; readonly can_close: boolean; } {
-    const prevChar = state.src[pos - 1];
-    const char = state.src[pos];
-    const nextChar = state.src[pos + 1];
-    const nextCharPlus1 = state.src[pos + 2];
-
-    if (
-        char === '$'
-        && prevChar !== '$' && prevChar !== '\\'
-        && nextChar === '$'
-        && nextCharPlus1 !== '$'
-    ) {
-        return { can_open: true, can_close: true };
+function findClosing(src: string, start: number, open: string, close: string): number {
+    if (open === close) {
+        for (let i = src.indexOf(close, start); i !== -1; i = src.indexOf(close, i + close.length)) {
+            if (!isEscaped(src, i)) {
+                return i;
+            }
+        }
+    } else {
+        // A second LaTeX opener starts a new candidate, not a nested expression.
+        for (let i = src.indexOf('\\', start); i !== -1; i = src.indexOf('\\', i + 2)) {
+            if (src[i + 1] === close[1]) {
+                return i;
+            }
+            if (src[i + 1] === open[1]) {
+                break;
+            }
+        }
     }
+    return -1;
+}
 
-    return { can_open: false, can_close: false };
+// Avoid pairing jQuery calls and shell variables without excluding $(x)$ or $.5$.
+const programmingDollar = /\$(?:\.[a-zA-Z_]|\(\s*["'#]|#\w)/y;
+
+function matchMath(src: string, pos: number) {
+    const dollar = src[pos] === '$';
+    const display = src[pos + 1] === (dollar ? '$' : '[');
+    const markup = dollar ? (display ? '$$' : '$') : (display ? '\\[' : '\\(');
+    const close = dollar ? markup : (display ? '\\]' : '\\)');
+    if (!src.startsWith(markup, pos) || isEscaped(src, pos)) {
+        return;
+    }
+    if (dollar) {
+        if (src[pos - 1] === '$' || (display && src[pos + 2] === '$')) {
+            return;
+        }
+        if (!display) {
+            programmingDollar.lastIndex = pos;
+            if ((pos > 0 && /\w/.test(src[pos - 1])) || programmingDollar.test(src)) {
+                return;
+            }
+        }
+    }
+    const start = pos + markup.length;
+    const match = findClosing(src, start, markup, close);
+    if (match <= start) {
+        return;
+    }
+    const end = match + close.length;
+    if (dollar) {
+        const invalidClose = display ? src[match - 1] === '$' : end < src.length && /\w/.test(src[end]);
+        if (src[end] === '$' || invalidClose) {
+            return;
+        }
+    }
+    const content = src.slice(start, match);
+    if (!dollar && !content.trim()) {
+        return;
+    }
+    return { markup, content, end, display };
 }
 
 function inlineMath(state: StateInline, silent: boolean): boolean {
-    if (state.src[state.pos] !== "$") {
-        return false;
-    }
-
-    const lastToken = state.tokens.at(-1);
-    if (lastToken?.type === 'html_inline') {
-        // We may be inside of inside of inline html
-        if (/^<\w+.+[^/]>$/.test(lastToken.content)) {
+    const match = matchMath(state.src, state.pos);
+    if (!match) {
+        if (state.src[state.pos] !== '$') {
             return false;
         }
-    }
-
-    let res = isValidInlineDelim(state, state.pos);
-    if (!res.can_open) {
         if (!silent) {
-            state.pending += "$";
+            state.pending += '$';
         }
-        state.pos += 1;
+        state.pos++;
         return true;
     }
-
-    // First check for and bypass all properly escaped delimieters
-    // This loop will assume that the first leading backtick can not
-    // be the first character in state.src, which is known since
-    // we have found an opening delimieter already.
-    let start = state.pos + 1;
-    let match = start;
-    let pos;
-    while ((match = state.src.indexOf("$", match)) !== -1) {
-        // Found potential $, look for escapes, pos will point to
-        // first non escape when complete
-        pos = match - 1;
-        while (state.src[pos] === "\\") {
-            pos -= 1;
-        }
-
-        // Even number of escapes, potential closing delimiter found
-        if (((match - pos) % 2) == 1) {
-            break;
-        }
-        match += 1;
+    if (match.end > state.posMax) {
+        return false;
     }
-
-    // No closing delimter found.  Consume $ and continue.
-    if (match === -1) {
-        if (!silent) {
-            state.pending += "$";
-        }
-        state.pos = start;
-        return true;
+    // Never consume an HTML tag as part of a formula, including a closing tag.
+    if (state.md.options.html && /<(?:[!?]|\/?[a-z][\w-]*(?:\s[^<>]*)?\/?>)/i.test(match.content)) {
+        return false;
     }
-
-    // Check if we have empty content, ie: $$.  Do not parse.
-    if (match - start === 0) {
-        if (!silent) {
-            state.pending += "$$";
-        }
-        state.pos = start + 1;
-        return true;
-    }
-
-    // Check for valid closing delimiter
-    res = isValidInlineDelim(state, match);
-    if (!res.can_close) {
-        if (!silent) {
-            state.pending += "$";
-        }
-        state.pos = start;
-        return true;
-    }
-
     if (!silent) {
-        const token = state.push('math_inline', 'math', 0);
-        token.markup = "$";
-        token.content = state.src.slice(start, match);
+        const token = state.push(match.display ? 'math_block' : 'math_inline', 'math', 0);
+        token.block = match.display;
+        token.markup = match.markup;
+        token.content = match.content;
     }
-
-    state.pos = match + 1;
+    state.pos = match.end;
     return true;
 }
 
-function blockMath(state: StateBlock, start: number, end: number, silent: boolean): boolean {
-    let found = false;
-    let pos = state.bMarks[start] + state.tShift[start];
-    let max = state.eMarks[start];
-
-    if (pos + 2 > max) {
-        return false;
+function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, continuation = false) {
+    const pos = state.bMarks[start] + state.tShift[start];
+    const bracket = latex && state.src.startsWith('\\[', pos);
+    if (!bracket && !state.src.startsWith('$$', pos)) {
+        return;
     }
-    if (state.src.slice(pos, pos + 2) !== '$$') {
-        return false;
+    const markup = bracket ? '\\[' : '$$';
+    const close = bracket ? '\\]' : '$$';
+    const first = state.src.slice(pos + 2, state.eMarks[start]);
+    const match = findClosing(first, 0, markup, close);
+    if (match !== -1) {
+        // Prose or another formula after the closer belongs to the inline parser.
+        if (first.slice(match + 2).trim()) {
+            return;
+        }
+        const content = first.slice(0, match).trimStart();
+        if (bracket && !content) {
+            return;
+        }
+        return { markup, next: start + 1, content: content ? content + '\n' : '' };
     }
-
-    pos += 2;
-    let firstLine = state.src.slice(pos, max);
-
-    // Check for single line expressions such as `$$x$$`
-    const endIndexes = [...firstLine.matchAll(/\$\$/g)];
-    if (endIndexes.length === 1 && endIndexes[0].index === firstLine.length - 2) {
-        // Fake inline expression such as `$$x$$`
-        // We actually want to treat this as a block instead of inline
-        firstLine = firstLine.trim().slice(0, -2);
-        found = true;
-    } else if (endIndexes.length > 1) {
-        // Multiple $$ in the first line, so this is not a block
-        // Should be treated as inline instead
-        return false;
-    }
-
-    if (silent) {
-        return true;
-    }
-
-    let lastLine: string | undefined;
-    let next: number;
-    let lastPos: number | undefined;
-    for (next = start; !found;) {
-        next++;
-        if (next >= end) {
+    const indent = continuation ? state.listIndent : state.blkIndent;
+    let next = start + 1;
+    let last: string | undefined;
+    for (; next < end; next++) {
+        if (!state.isEmpty(next) && state.sCount[next] < indent) {
             break;
         }
-
-        pos = state.bMarks[next] + state.tShift[next];
-        max = state.eMarks[next];
-
-        if (pos < max && state.tShift[next] < state.blkIndent) {
-            // non-empty line with negative indent should stop the list:
+        const line = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
+        const index = findClosing(line, 0, markup, close);
+        if (index !== -1) {
+            if (bracket && line.slice(index + 2).trim()) {
+                return;
+            }
+            last = line.slice(0, index);
             break;
         }
-
-        if (state.src.slice(pos, max).trim().slice(-2) === '$$') {
-            lastPos = state.src.slice(0, max).lastIndexOf('$$');
-            lastLine = state.src.slice(pos, lastPos);
-            found = true;
-        }
-        else if (state.src.slice(pos, max).trim().includes('$$')) {
-            lastPos = state.src.slice(0, max).trim().indexOf('$$');
-            lastLine = state.src.slice(pos, lastPos);
-            found = true;
+        if (bracket && line.includes(markup)) {
+            return;
         }
     }
+    if (last === undefined && (bracket || continuation)) {
+        return;
+    }
+    const content = (first.trim() ? first + '\n' : '')
+        + state.getLines(start + 1, next, state.tShift[start], true)
+        + (last?.trim() ? last : '');
+    if (bracket && !content.trim()) {
+        return;
+    }
+    return { markup, next: last === undefined ? next : next + 1, content };
+}
 
-    state.line = next + 1;
-
+function pushDisplay(state: StateBlock, start: number, display: NonNullable<ReturnType<typeof readDisplay>>) {
     const token = state.push('math_block', 'math', 0);
     token.block = true;
-    token.content = (firstLine && firstLine.trim() ? firstLine + '\n' : '')
-        + state.getLines(start + 1, next, state.tShift[start], true)
-        + (lastLine && lastLine.trim() ? lastLine : '');
-    token.map = [start, state.line];
-    token.markup = '$$';
-    return true;
+    token.content = display.content;
+    token.map = [start, display.next];
+    token.markup = display.markup;
+    state.line = display.next;
+}
+
+// An unindented display directly following list prose would end the list before
+// the block parser could consume it. Keep the whole display in the current item.
+function listDisplay(state: StateBlock, start: number, end: number, latex: boolean): boolean {
+    if (state.listIndent < 0 || start + 1 >= end) {
+        return false;
+    }
+    const terminators = state.md.block.ruler.getRules('paragraph');
+    const parent = state.parentType;
+    state.parentType = 'paragraph';
+    try {
+        for (let line = start + 1; line < end && !state.isEmpty(line); line++) {
+            if (state.sCount[line] < state.blkIndent && state.sCount[line] >= state.listIndent) {
+                let display = readDisplay(state, line, end, latex, true);
+                if (display) {
+                    state.parentType = parent;
+                    state.md.block.tokenize(state, start, line);
+                    do {
+                        pushDisplay(state, line, display);
+                        line = state.line;
+                        display = line < end && state.sCount[line] >= state.listIndent
+                            ? readDisplay(state, line, end, latex, true) : undefined;
+                    } while (display);
+                    return true;
+                }
+            }
+            if (terminators.some(rule => rule(state, line, end, true))) {
+                break;
+            }
+        }
+    } finally {
+        state.parentType = parent;
+    }
+    return false;
 }
 
 function blockBareMath(state: StateBlock, start: number, end: number, silent: boolean): boolean {
@@ -281,82 +267,6 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
     return true;
 }
 
-function inlineMathBlock(state: StateInline, silent: boolean): boolean {
-    var start, match, token, res, pos;
-
-    if (state.src.slice(state.pos, state.pos + 2) !== "$$") {
-        return false;
-    }
-
-    res = isValidBlockDelim(state, state.pos);
-    if (!res.can_open) {
-        if (!silent) {
-            state.pending += "$$";
-        }
-        state.pos += 2;
-        return true;
-    }
-
-    // First check for and bypass all properly escaped delimieters
-    // This loop will assume that the first leading backtick can not
-    // be the first character in state.src, which is known since
-    // we have found an opening delimieter already.
-    start = state.pos + 2;
-    match = start;
-    while ((match = state.src.indexOf("$$", match)) !== -1) {
-        // Found potential $$, look for escapes, pos will point to
-        // first non escape when complete
-        pos = match - 1;
-        while (state.src[pos] === "\\") {
-            pos -= 1;
-        }
-
-        // Even number of escapes, potential closing delimiter found
-        if (((match - pos) % 2) == 1) {
-            break;
-        }
-        match += 2;
-    }
-
-    // No closing delimter found.  Consume $$ and continue.
-    if (match === -1) {
-        if (!silent) {
-            state.pending += "$$";
-        }
-        state.pos = start;
-        return true;
-    }
-
-    // Check if we have empty content, ie: $$$$.  Do not parse.
-    if (match - start === 0) {
-        if (!silent) {
-            state.pending += "$$$$";
-        }
-        state.pos = start + 2;
-        return true;
-    }
-
-    // Check for valid closing delimiter
-    res = isValidBlockDelim(state, match);
-    if (!res.can_close) {
-        if (!silent) {
-            state.pending += "$$";
-        }
-        state.pos = start;
-        return true;
-    }
-
-    if (!silent) {
-        token = state.push('math_block', 'math', 0);
-        token.block = true;
-        token.markup = "$$";
-        token.content = state.src.slice(start, match);
-    }
-
-    state.pos = match + 2;
-    return true;
-}
-
 function inlineBareBlock(state: StateInline, silent: boolean): boolean {
     const text = state.src.slice(state.pos);
 
@@ -403,60 +313,6 @@ function inlineBareBlock(state: StateInline, silent: boolean): boolean {
     return true;
 }
 
-// For any html block that contains math, replace the html block token with new tokens that separate out
-// the html blocks from the math
-function handleMathInHtml(state: StateCore, mathType: string, mathMarkup: string, mathRegex: RegExp) {
-    const tokens = state.tokens;
-
-    for (let index = tokens.length - 1; index >= 0; index--) {
-        const currentToken = tokens[index];
-        const newTokens: Token[] = [];
-
-        if (currentToken.type !== "html_block") {
-            continue;
-        }
-
-        const content = currentToken.content;
-
-        // Process for each math referenced within the html block
-        for (const match of content.matchAll(mathRegex)) {
-            if (!match.groups) {
-                continue;
-            }
-
-            const html_before_math = match.groups.html_before_math;
-            const math = match.groups.math;
-            const html_after_math = match.groups.html_after_math;
-
-            if (html_before_math) {
-                newTokens.push({ ...currentToken, type: "html_block", map: null, content: html_before_math } as Token);
-            }
-
-            if (math) {
-                newTokens.push({
-                    ...currentToken,
-                    type: mathType,
-                    map: null,
-                    content: math,
-                    markup: mathMarkup,
-                    block: true,
-                    tag: "math",
-                } as Token);
-            }
-
-            if (html_after_math) {
-                newTokens.push({ ...currentToken, type: "html_block", map: null, content: html_after_math } as Token);
-            }
-        }
-
-        // Replace the original html_block token with the newly expanded tokens
-        if (newTokens.length > 0) {
-            tokens.splice(index, 1, ...newTokens);
-        }
-    }
-    return true;
-}
-
 function escapeHtml(unsafe: string): string {
     return unsafe
         .replace(/&/g, "&amp;")
@@ -467,16 +323,21 @@ function escapeHtml(unsafe: string): string {
 }
 
 
-export default function (md: import('markdown-it'), options?: MarkdownKatexOptions) {
+function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptions) {
     const katex = options?.katex ?? localKatex;
     const enableBareBlocks = options?.enableBareBlocks;
-    const enableMathBlockInHtml = options?.enableMathBlockInHtml;
-    const enableMathInlineInHtml = options?.enableMathInlineInHtml;
+    const latex = !!options?.enableLatexDelimiters;
     const enableFencedBlocks = options?.enableFencedBlocks;
 
     // #region Parsing
-    md.inline.ruler.after('escape', 'math_inline', inlineMath);
-    md.inline.ruler.after('escape', 'math_inline_block', inlineMathBlock);
+    md.inline.ruler.after('escape', 'math_inline', (state, silent) =>
+        state.src[state.pos] === '$' && state.src[state.pos + 1] !== '$' && inlineMath(state, silent));
+    md.inline.ruler.after('escape', 'math_inline_block', (state, silent) =>
+        state.src.startsWith('$$', state.pos) && inlineMath(state, silent));
+    if (latex) {
+        md.inline.ruler.before('escape', 'math_latex', (state, silent) =>
+            state.src[state.pos] === '\\' && inlineMath(state, silent));
+    }
     if (enableBareBlocks) {
         md.inline.ruler.before('text', 'math_inline_bare_block', inlineBareBlock);
     }
@@ -485,28 +346,32 @@ export default function (md: import('markdown-it'), options?: MarkdownKatexOptio
         if (enableBareBlocks && blockBareMath(state, start, end, silent)) {
             return true;
         }
-        return blockMath(state, start, end, silent);
+        const display = readDisplay(state, start, end, latex);
+        if (!display) {
+            return false;
+        }
+        if (!silent) {
+            pushDisplay(state, start, display);
+        }
+        return true;
     }, {
         alt: ['paragraph', 'reference', 'blockquote', 'list']
     });
 
-    // Regex to capture any html prior to math block, the math block (single or multi line), and any html after the math block
-    const math_block_within_html_regex = /(?<html_before_math>[\s\S]*?)\$\$(?<math>[\s\S]+?)\$\$(?<html_after_math>(?:(?!\$\$[\s\S]+?\$\$)[\s\S])*)/gm;
+    const listDisplays = new WeakMap<StateBlock, boolean>();
+    md.block.ruler.before('paragraph', 'math_list', (state, start, end, silent) => {
+        if (silent || state.listIndent < 0) {
+            return false;
+        }
+        let possible = listDisplays.get(state);
+        if (possible === undefined) {
+            possible = state.src.includes('$$') || (latex && state.src.includes('\\['));
+            listDisplays.set(state, possible);
+        }
+        return possible && listDisplay(state, start, end, latex);
+    });
 
-    // Regex to capture any html prior to math inline, the math inline (single line), and any html after the math inline
-    const math_inline_within_html_regex = /(?<html_before_math>[\s\S]*?)\$(?<math>.*?)\$(?<html_after_math>(?:(?!\$.*?\$)[\s\S])*)/gm;
-
-    if (enableMathBlockInHtml) {
-        md.core.ruler.push("math_block_in_html_block", (state) => {
-            return handleMathInHtml(state, "math_block", "$$", math_block_within_html_regex);
-        });
-    }
-
-    if (enableMathInlineInHtml) {
-        md.core.ruler.push("math_inline_in_html_block", (state) => {
-            return handleMathInHtml(state, "math_inline", "$", math_inline_within_html_regex);
-        });
-    }
+    md.core.ruler.after('inline', 'math_in_html', state => handleMathInHtml(state, options, matchMath));
     // #endregion
 
     // #region Rendering
@@ -566,4 +431,8 @@ export default function (md: import('markdown-it'), options?: MarkdownKatexOptio
     }
 
     // #endregion
-};
+    return md;
+}
+
+// Keep require(...).default working while exporting the callable plugin itself.
+export = Object.assign(markdownItKatex, { default: markdownItKatex });
