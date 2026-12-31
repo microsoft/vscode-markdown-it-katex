@@ -166,7 +166,7 @@ const md = new MarkdownIt({ html: true }).use(mk, {
   Math is confined to text, skipping attributes, comments, `code`, `pre`,
   `script`, `style` and `textarea`. Inside these elements, even bare equations
   stay literal. A comment split across blank lines in a raw HTML block
-  keeps math literal until `-->`. Markdown-it handles inline formatting, escapes and other
+  keeps math literal until `-->` or `--!>`. Markdown-it handles inline formatting, escapes and other
   plugins such as footnotes in a single pass. The plugin does not sanitize HTML.
 
 All three options default to `false`.

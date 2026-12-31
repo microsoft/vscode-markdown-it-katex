@@ -40,7 +40,7 @@ export function closesProtectedHtml(state: StateBlock, line: string): boolean {
         return false;
     }
     const closingTag = line.includes('</') && /<\/(?:code|pre|script|style|textarea)\s*>/i.test(line);
-    if (!closingTag && !/-->|\]\]>|\?>/.test(line)) {
+    if (!closingTag && !/--!?>|\]\]>|\?>/.test(line)) {
         return false;
     }
     // Check earlier blocks only at a potential boundary. A closing tag written
@@ -77,7 +77,7 @@ export function closesProtectedHtml(state: StateBlock, line: string): boolean {
             }
         }
     }
-    return context.html.until ? line.includes(context.html.until) : closingTag && context.html.protected;
+    return context.html.until ? context.html.until.test(line) : closingTag && context.html.protected;
 }
 
 export function hasHtml(state: StateBlock): boolean {
@@ -172,7 +172,7 @@ export function containsHtml(src: string, start: number, content: string, tokens
 class HtmlContext {
     private readonly protectedTags: string[] = [];
     readonly singleLetterTags: string[] = [];
-    until = '';
+    until?: RegExp;
     private tag = '';
     private quote = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
@@ -181,17 +181,15 @@ class HtmlContext {
         return !!(this.protectedTags.length || this.until || this.tag);
     }
 
-    continueMarkup(src: string, pos: number): number {
+    continueMarkup(src: string, pos: number, end = this.until?.exec(src.slice(pos))): number {
         if (!this.until) {
             return this.continueTag(src, pos);
         }
-        const end = src.indexOf(this.until, pos);
-        if (end < 0) {
+        if (!end) {
             return -1;
         }
-        pos = end + this.until.length;
-        this.until = '';
-        return pos;
+        this.until = undefined;
+        return pos + end.index + end[0].length;
     }
 
     private continueTag(src: string, pos: number, requireEnd = false): number {
@@ -287,12 +285,15 @@ class HtmlContext {
                 }
                 switch (match[0]) {
                     case '<!--':
-                        // The closing "-->" can overlap the opener in <!--> and <!--->.
-                        pos -= 2;
-                        this.until = '-->';
+                        // Only <!--> and <!---> close before a full terminator.
+                        if (src[pos] === '>' || src.startsWith('->', pos)) {
+                            pos += src[pos] === '>' ? 1 : 2;
+                        } else {
+                            this.until = /--!?>/;
+                        }
                         break;
-                    case '<![CDATA[': this.until = ']]>'; break;
-                    case '<?': this.until = '?>'; break;
+                    case '<![CDATA[': this.until = /\]\]>/; break;
+                    case '<?': this.until = /\?>/; break;
                     default: this.tag = match[0].slice(1).toLowerCase();
                 }
             }
@@ -335,8 +336,9 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
             }
             if (token.type === 'inline' && token.children) {
                 // A blank line can split an attribute or comment across Markdown blocks.
-                const until = context.until;
-                const end = context.continueMarkup(token.content, 0);
+                const match = context.until?.exec(token.content);
+                const until = match?.[0] ?? '';
+                const end = context.continueMarkup(token.content, 0, match);
                 if (end > until.length) {
                     const prefix = new state.Token('text', '', 0);
                     prefix.content = state.md.utils.unescapeAll(token.content.slice(0, end - until.length));

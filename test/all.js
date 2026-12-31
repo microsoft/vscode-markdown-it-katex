@@ -185,6 +185,8 @@ tape('comments split by Markdown blocks end before subsequent math and headings'
 		}
 		const sameLine = '<div>\n<!--\n\n$x$ --> **after** $y$\n\n</div>';
 		t.match(md.render(sameLine), /\$x\$ --> <strong>after<\/strong> <span class="katex">/);
+		const alternate = '<div>\n<!-- comment\n\n$$\n\n--!>\n\n</div>\n\n# After\n\n$y$';
+		t.match(md.render(alternate), /--!>[\s\S]*<h1>After<\/h1>\s*<p><span class="katex">/);
 		t.deepEqual(math(md, '<!--\n\n$x$\n\n-->\n\n$y$'), [['math_inline', 'y']]);
 		t.deepEqual(math(md, '`<!--` $x$ `-->` and $y$'), [['math_inline', 'x'], ['math_inline', 'y']]);
 	}
@@ -412,6 +414,7 @@ tape('raw HTML math is limited to text and each option is independent', t => {
 	for (const comment of ['<!-->', '<!--->']) {
 		t.deepEqual(math(md, `${comment}\n\n<p>$x$</p>\n\n$y$`), [['math_inline', 'x'], ['math_inline', 'y']]);
 	}
+	t.deepEqual(math(md, '<div><!--!> $x$ --!> $y$</div>'), [['math_inline', 'y']]);
 	const split = '<div><code>\n\n<span>\n$x$\n</span>\n\n$y$\n\n$$z$$\n\n</code></div>\n\n<p>$w$</p>';
 	t.deepEqual(math(md, split), [['math_inline', 'w']]);
 	t.deepEqual(math(md, '<p>$x$</p>'), [['math_inline', 'x']]);
