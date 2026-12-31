@@ -322,6 +322,20 @@ tape('raw boolean attributes keep math inside protected elements literal', t => 
 	t.end();
 });
 
+tape('math in raw HTML keeps one source-mapped block per original block', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const source = '<div>\n<p>before $x$ and $$y$$ after</p>\n</div>\n\n<p>$z$</p>';
+	const tokens = md.parse(source, {});
+	t.deepEqual(tokens.filter(token => token.type === 'html_block').map(token => token.map), [[0, 3], [4, 5]]);
+	t.deepEqual(tokens.filter(token => token.type === 'html_inline').map(token => token.content), [
+		' and ', ' after</p>\n</div>\n', '</p>'
+	]);
+	t.deepEqual(md.parse('> <p>before $x$', {}).map(token => token.type), [
+		'blockquote_open', 'html_block', 'math_inline', 'blockquote_close'
+	]);
+	t.end();
+});
+
 tape('raw HTML math is limited to text and each option is independent', t => {
 	const parser = options => mdIt({ html: true }).use(mdk, options);
 	const md = parser(htmlOptions);

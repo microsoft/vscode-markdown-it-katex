@@ -287,10 +287,10 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
         const src = token.content;
         let offset = 0;
         const pushHtml = (end: number) => {
-            if (offset < end) {
-                const part = new state.Token('html_block', '', 0);
+            if (offset === 0 || offset < end) {
+                // Keep the original source map without triggering block renderers between formulas.
+                const part = offset === 0 ? token : new state.Token('html_inline', '', 0);
                 part.level = token.level;
-                part.block = true;
                 part.content = src.slice(offset, end);
                 tokens.push(part);
             }
