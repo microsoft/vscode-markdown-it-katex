@@ -56,8 +56,6 @@ md.use(mk);
 const result = md.render("# Math Rulez! \n  $\\sqrt{3x-1}+(1+x)^2$");
 ```
 
-Existing `require("@vscode/markdown-it-katex").default` calls also work.
-
 Include the KaTeX stylesheet in your html:
 
 ```html
@@ -132,16 +130,22 @@ console.log(chemResult);
 
 ## Syntax
 
-Inline math accepts spaces inside the delimiters (`$ x $`) and optional backticks
-(`` $`x`$ ``). Dollar signs in prices such as `$20,000 and $30,000` and common
-jQuery expressions like `$.get`, `$("#id")` are not math. Escape a literal dollar
-sign as `\$` or put code in backticks to avoid ambiguity.
+Dollar signs in expressions such as `$.get`, `$("#id")` and the shell variable
+`$#` do not start inline math. Escape a literal dollar sign as `\$` or put code
+in backticks to avoid ambiguity.
 
 A display formula on the line immediately after list item text stays in that item.
 Leave a blank line before an unindented `$$` block to put it outside the list.
 Text following a same-line closing `$$` stays in the paragraph.
 
-### Optional delimiters and HTML
+### LaTeX delimiters and math in HTML
+
+Set `enableLatexDelimiters` to `true` to use `\(x\)` for inline math and
+`\[x\]` for display math, including multiline displays.
+
+With Markdown-it's `html` enabled, inline formatting tags can surround math,
+as in `Mean <span>$x$</span>`. For math in **raw HTML blocks** such as
+`<div>...</div>`, enable inline and display math separately:
 
 ```javascript
 const md = new MarkdownIt({ html: true }).use(mk, {
@@ -151,25 +155,10 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 });
 ```
 
-- `enableLatexDelimiters` recognizes `\(x\)` as inline math and `\[x\]` as
-  display math, including multiline displays. By default Markdown treats the
-  backslashes as escapes. Code spans and fenced code keep their normal behavior.
-- With Markdown-it's `html` enabled, ordinary inline formatting such as
-  `Mean <span>$x$</span>` allows math. The two HTML options independently enable
-  inline and display math in **raw HTML blocks** such as `<div>...</div>`.
-  Comparisons such as `<p>$x<y + z$ and $w$</p>` render both formulas.
-  In compact comparisons like `$a<b>c$`, a single letter between operands
-  is treated as a variable, not an opening HTML tag, even in
-  `<b><i>note</i> $a<b>c$</b>`.
-  A comparison like `a<b and n=1` at the end of a raw HTML block leaves
-  formatting and math in the next paragraph intact.
-  Math is confined to text, skipping attributes, comments, `code`, `pre`,
-  `script`, `style` and `textarea`. Inside these elements, even bare equations
-  stay literal. A comment split across blank lines in a raw HTML block
-  keeps math literal until `-->` or `--!>`. Markdown-it handles inline formatting, escapes and other
-  plugins such as footnotes in a single pass. The plugin does not sanitize HTML.
-
-All three options default to `false`.
+Math delimiters must pair within the same text segment. For example,
+`<div title="$x$">$y$</div>` renders only `y` as math. Formulas stay literal
+in attributes, comments, `code`, `pre`, `script`, `style` and `textarea`.
+Only enable raw HTML for trusted input.
 
 ## Math Syntax Support
 
