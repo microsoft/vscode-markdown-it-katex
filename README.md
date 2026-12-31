@@ -161,10 +161,12 @@ in attributes, comments, `code`, `pre`, `script`, `style` and `textarea`.
 Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
-Comparisons such as `$a<b>c$`, `$a<b> c$` and `$a<b>-c$` render as math unless
-the `<b>` opens a matching HTML element, as in `$a<b>c$<i>note</i></b>`.
-If the `</b>` closes an enclosing `<b>`, the comparison renders as math
-even when the opening tag is in an earlier paragraph.
+Single letters in angle brackets render as math in formulas such as `$a <b> c$`,
+`$a<b>+c$`, `$<x>^2$` and `$a^{<t>}$` unless they open a matching HTML
+element, as in `$a<b>c$<i>note</i></b>`. An enclosing `<b>` takes precedence,
+even when it starts in an earlier paragraph. For example, in
+`<div>$a<b>c<br>d$ and $e<b>f$</b></div>` the line break splits the first
+formula, and the second renders inside the bold text.
 Only enable raw HTML for trusted input.
 
 ## Math Syntax Support

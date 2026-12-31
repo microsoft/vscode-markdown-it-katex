@@ -4,17 +4,15 @@ import type StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
 
-type MatchMath = (src: string, pos: number) => {
+type MathMatch = {
     markup: string;
     content: string;
     display: boolean;
     end: number;
-} | undefined;
-
-type HtmlMath = {
-    formulaEnd(start: number, index: number): number;
-    text(start: number, end: number): void;
 };
+
+type MatchMath = (src: string, pos: number) => MathMatch | undefined;
+type FormulaEnd = (start: number, index: number) => number;
 
 const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
@@ -154,20 +152,69 @@ export function finishInline(tokens: Token[]): boolean {
     return true;
 }
 
-// A single letter between operands can be a comparison (a<b>c).
-const compactComparison = /(?<=[\w)\]}])<[a-z]>(?=\s*(?:-\s*)?[\w({\\])/iy;
+// A bare single letter can be a comparison (a<b>c) or TeX such as <x>^2.
+const angle = /<[a-z]>/i;
+const inlineTag = /<(?![a-z]>)(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/i;
+const rawBoundary = new RegExp(`(?!<[a-z]>)(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
-function isCompactComparison(src: string, index: number): boolean {
-    compactComparison.lastIndex = index;
-    return src[index + 2] === '>' && compactComparison.test(src);
+function isAngle(src: string, index: number): boolean {
+    return src[index + 2] === '>' && /[a-z]/i.test(src[index + 1]);
 }
+
+type AngleFormula = { end: number; tags: string[] };
 
 class TagPairs {
     private absent = '';
     private paired?: Set<number>;
+    private readonly candidates: RegExp;
+    private displayClosers?: Set<number>;
 
-    hasCloser(src: string, index: number): boolean {
+    constructor(
+        private readonly src: string,
+        private readonly matchMath: MatchMath,
+        latex: boolean,
+        private readonly options?: MarkdownKatexOptions,
+    ) {
+        this.candidates = latex ? /\$|\\(?:\(|\[)/g : /\$/g;
+    }
+
+    rejectDisplay({ markup, end, content }: MathMatch) {
+        // A closing $$ in "d$$ and $$e" must not turn " and " into a display.
+        const disabled = this.options && !this.options.enableMathBlockInHtml;
+        if (markup === '$$' && (disabled || (/\S$/.test(content) && /\s/.test(this.src[end])))) {
+            (this.displayClosers ??= new Set()).add(end - 2);
+        }
+    }
+
+    isDisplayCloser(pos: number): boolean {
+        return this.displayClosers?.has(pos) ?? false;
+    }
+
+    formulaEnd(start: number, index: number): number {
+        const { src, candidates, options } = this;
+        // Only look for openers before the angle, but allow their closers to follow it.
+        const prefix = src.slice(0, index);
+        candidates.lastIndex = start;
+        let candidate;
+        while ((candidate = candidates.exec(prefix))) {
+            const math = !this.isDisplayCloser(candidate.index) && this.matchMath(src, candidate.index);
+            if (math) {
+                if (math.end > index) {
+                    const enabled = !options || (math.display ? options.enableMathBlockInHtml : options.enableMathInlineInHtml);
+                    if (!enabled || (options ? HtmlContext.crossesBoundary(src, index + 3, math.end) : inlineTag.test(math.content))) {
+                        this.rejectDisplay(math);
+                        return index;
+                    }
+                    return math.end;
+                }
+                candidates.lastIndex = math.end;
+            }
+        }
+        return index;
+    }
+
+    private hasCloser(src: string, index: number): boolean {
         // Check each letter at most once. Most inequalities have no possible closer.
         const name = src[index + 1].toLowerCase();
         if (this.absent.includes(name)) {
@@ -180,65 +227,85 @@ class TagPairs {
         return true;
     }
 
-    has(src: string, index: number, context: HtmlContext | StateInline): boolean {
+    has(index: number, end: number, context: HtmlContext | StateInline): boolean {
+        const src = this.src;
         if (this.paired) {
-            return this.paired.has(index);
+            return this.paired.has(end);
         }
-        if (!this.hasCloser(src, index)) {
-            return false;
+        let pos = index;
+        while (!isAngle(src, pos) || !this.hasCloser(src, pos)) {
+            pos = src.indexOf('<', pos + 1);
+            if (pos < 0 || pos >= end) {
+                return false;
+            }
         }
 
-        // Index the run once. In <b>$a<b>c$</b> the outer b claims the closer;
+        // Index whole formulas by their end, so a paired tag rejects all their angles.
+        // In <b>$a<b>c$</b> the outer b claims the closer;
         // in $a<b>c$<i>note</i></b> only the ambiguous opening tag can claim it.
         const paired = new Set<number>();
-        const candidates = new Map<string, number[]>();
+        const candidates = new Map<string, AngleFormula[]>();
         const outer = context instanceof HtmlContext ? context : scanInline(context.tokens, true)?.html;
-        const probe = new HtmlContext((tag, end) => {
-            if (tag.length === 1 && isCompactComparison(src, end - 3)) {
-                const positions = candidates.get(tag) ?? [];
-                positions.push(end - 3);
-                candidates.set(tag, positions);
-                return true;
-            }
+        const probe = new HtmlContext(tag => {
             if (tag.length === 2 && tag[0] === '/' && probe.openTags.at(-1) !== tag[1]) {
-                const opener = candidates.get(tag[1])?.pop();
-                if (opener !== undefined) {
-                    paired.add(opener);
+                const openers = candidates.get(tag[1]);
+                let formula;
+                while ((formula = openers?.pop())) {
+                    if (!paired.has(formula.end)) {
+                        paired.add(formula.end);
+                        // Rejecting one angle makes its siblings real tags too.
+                        for (const name of formula.tags) {
+                            probe.openTags.push(name);
+                        }
+                        break;
+                    }
                 }
             }
-            return false;
         }, outer?.openTags.slice());
         const inline = context instanceof HtmlContext ? undefined : new context.md.inline.State(src, context.md, context.env, []);
-        probe.scan(src, undefined, inline, index);
+        probe.scan(src, {
+            angle: (start, pos) => {
+                const formula: AngleFormula = { end: pos === index ? end : this.formulaEnd(start, pos), tags: [] };
+                for (let i = pos; i >= 0 && i < formula.end; i = src.indexOf('<', i + 1)) {
+                    if (isAngle(src, i)) {
+                        const tag = src[i + 1].toLowerCase();
+                        formula.tags.push(tag);
+                        const positions = candidates.get(tag) ?? [];
+                        positions.push(formula);
+                        candidates.set(tag, positions);
+                    }
+                }
+                return formula.end;
+            }
+        }, inline, index);
         this.paired = paired;
-        return paired.has(index);
+        return paired.has(end);
     }
 }
 
-export function containsHtml(state: StateInline, start: number, content: string): boolean {
-    if (!content.includes('<') || /^<[a-z]>$/i.test(content)) {
+export function containsHtml(state: StateInline, math: MathMatch, matchMath: MatchMath, latex: boolean): boolean {
+    const { markup, content, end } = math;
+    if (markup === '$$' && inlinePairs.get(state)?.isDisplayCloser(state.pos)) {
+        return true;
+    }
+    if (!content.includes('<')) {
         return false;
     }
-    const inlineTag = /<(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/gi;
-    let match;
-    while ((match = inlineTag.exec(content))) {
-        const index = start + match.index;
-        if (!isCompactComparison(state.src, index)) {
-            return true;
-        }
-        if (state.src.indexOf('<', index + 3) < 0) {
-            continue;
-        }
-        let pairs = inlinePairs.get(state);
-        if (!pairs) {
-            pairs = new TagPairs();
-            inlinePairs.set(state, pairs);
-        }
-        if (pairs.has(state.src, index, state)) {
-            return true;
-        }
+    const pos = content.search(angle);
+    const start = state.pos + markup.length;
+    if (pos < 0 || state.src.indexOf('<', start + pos + 3) < 0) {
+        return inlineTag.test(content);
     }
-    return false;
+    let pairs = inlinePairs.get(state);
+    if (!pairs) {
+        pairs = new TagPairs(state.src, matchMath, latex);
+        inlinePairs.set(state, pairs);
+    }
+    if (inlineTag.test(content)) {
+        pairs.rejectDisplay(math);
+        return true;
+    }
+    return pairs.has(start + pos, end, state);
 }
 
 // Markdown can split one HTML element into several blocks at blank lines.
@@ -250,7 +317,21 @@ class HtmlContext {
     private quote = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
-    constructor(private readonly onTag?: (tag: string, end: number) => boolean, readonly openTags: string[] = []) {}
+    constructor(private readonly onTag?: (tag: string) => void, readonly openTags: string[] = []) {}
+
+    // Check the entire candidate before skipping any tags, including when
+    // looking ahead on behalf of an earlier formula in the same text run.
+    static crossesBoundary(src: string, pos: number, end: number): boolean {
+        const prefix = src.slice(0, end);
+        rawBoundary.lastIndex = pos;
+        let match;
+        while ((match = rawBoundary.exec(prefix))) {
+            if (!match[1] || new HtmlContext().assignedTagEnd(src, match[1], rawBoundary.lastIndex) !== undefined) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     get protected(): boolean {
         return !!(this.protectedTags.length || this.until || this.tag);
@@ -281,7 +362,8 @@ class HtmlContext {
                     this.protectedTags.pop();
                 } else if (/^(code|pre|script|style|textarea)$/.test(this.tag)) {
                     this.protectedTags.push(this.tag);
-                } else if (!this.protectedTags.length && !this.onTag?.(this.tag, pos)) {
+                } else if (!this.protectedTags.length) {
+                    this.onTag?.(this.tag);
                     if (this.tag[0] === '/') {
                         if (this.tag.slice(1) === this.openTags.at(-1)) {
                             this.openTags.pop();
@@ -306,9 +388,22 @@ class HtmlContext {
         return pos;
     }
 
-    scan(src: string, math?: HtmlMath, inline?: StateInline, pos = 0) {
+    private assignedTagEnd(src: string, name: string, pos: number): number | undefined {
+        this.tag = name.slice(1).toLowerCase();
+        const end = this.continueTag(src, pos, true);
+        if (!this.tag) {
+            return end;
+        }
+        this.tag = this.quote = '';
+        this.attribute = 'name';
+        return undefined;
+    }
+
+    scan(src: string, math?: {
+        angle: FormulaEnd;
+        text?(start: number, end: number): void;
+    }, inline?: StateInline, pos = 0) {
         const pattern = inline ? inlineLookahead : this.onTag ? rawLookahead : markup;
-        let pairs: TagPairs | undefined;
         while (pos < src.length) {
             if (this.until || this.tag) {
                 pos = this.continueMarkup(src, pos);
@@ -343,28 +438,24 @@ class HtmlContext {
                         pattern.lastIndex = inline.pos;
                         continue;
                     }
-                    if (math && !top && isCompactComparison(src, match.index)) {
+                    if (math && !top && isAngle(src, match.index)) {
                         // In prose, "Some<b> bold" opens a real tag even if it closes in a later block.
-                        if (mathEnd <= match.index) {
-                            mathEnd = math.formulaEnd(mathEnd, match.index);
-                        }
-                        if (mathEnd > match.index && !(pairs ??= new TagPairs()).has(src, match.index, this)) {
+                        mathEnd = math.angle(mathEnd, match.index);
+                        if (mathEnd > match.index) {
+                            pattern.lastIndex = mathEnd;
                             continue;
                         }
                     }
                     if (!match[1]) {
                         break;
                     }
-                    this.tag = match[1].slice(1).toLowerCase();
-                    const end = this.continueTag(src, pattern.lastIndex, true);
-                    if (!this.tag) {
+                    const end = this.assignedTagEnd(src, match[1], pattern.lastIndex);
+                    if (end !== undefined) {
                         pattern.lastIndex = end;
                         break;
                     }
-                    this.tag = this.quote = '';
-                    this.attribute = 'name';
                 }
-                if (!top && math && pos < (match?.index ?? src.length)) {
+                if (!top && math?.text && pos < (match?.index ?? src.length)) {
                     math.text(pos, match?.index ?? src.length);
                 }
                 if (!match) {
@@ -397,13 +488,7 @@ function hasAmbiguousComparison(src: string): boolean {
     if (end <= 0) {
         return false;
     }
-    const pairs = new TagPairs();
-    for (let i = src.indexOf('<'); i >= 0 && i < end; i = src.indexOf('<', i + 1)) {
-        if (isCompactComparison(src, i) && pairs.hasCloser(src, i)) {
-            return true;
-        }
-    }
-    return false;
+    return angle.test(src.slice(0, end));
 }
 
 // An earlier tag can change entity decoding or claim the closing tag of an apparent comparison.
@@ -505,29 +590,13 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 tokens.push(part);
             }
         };
-        function formulaEnd(start: number, index: number) {
-            // Only look for openers before the tag, but allow their closers to follow it.
-            const prefix = src.slice(0, index);
-            candidates.lastIndex = start;
-            let candidate;
-            while ((candidate = candidates.exec(prefix))) {
-                const math = matchMath(src, candidate.index);
-                if (math) {
-                    if (math.end > index) {
-                        return math.end;
-                    }
-                    candidates.lastIndex = math.end;
-                }
-            }
-            return index;
-        }
         function text(start: number, end: number) {
             const run = src.slice(start, end);
             candidates.lastIndex = 0;
             let candidate;
             while ((candidate = candidates.exec(run))) {
                 const math = matchMath(run, candidate.index);
-                if (!math) {
+                if (!math || pairs?.isDisplayCloser(start + candidate.index)) {
                     continue;
                 }
                 candidates.lastIndex = math.end;
@@ -544,7 +613,15 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 offset = start + math.end;
             }
         }
-        context.scan(src, { formulaEnd, text });
+        let pairs: TagPairs | undefined;
+        context.scan(src, {
+            text,
+            angle(start, index) {
+                pairs ??= new TagPairs(src, matchMath, !!options?.enableLatexDelimiters, options);
+                const end = pairs.formulaEnd(start, index);
+                return end > index && pairs.has(index, end, context) ? index : end;
+            }
+        });
         pushHtml(src.length);
     }
     advance();

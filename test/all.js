@@ -200,6 +200,39 @@ tape('compact comparisons only yield to matching HTML tags', t => {
 	t.end();
 });
 
+tape('single-letter angles in formulas yield to genuine HTML pairs', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
+		for (const formula of ['a <b> c', 'a<b>+c', '<x>^2', 'a^{<t>}', '<x>_i', '<x>+<y>']) {
+			const source = wrap(`$${formula}$`);
+			t.deepEqual(math(md, source), [['math_inline', formula]], source);
+		}
+		t.deepEqual(math(md, wrap('Before $$<x>^2$$ and \\(a^{<t>}\\)')), [['math_inline_block', '<x>^2'], ['math_inline', 'a^{<t>}']]);
+		t.deepEqual(math(md, wrap('$a <b> c$<i>note</i></b> and $<x>^2$</x>')), []);
+		t.deepEqual(math(md, wrap('<b>$a <b> c$</b> then $a<b>+c$</b>')), [['math_inline', 'a <b> c']]);
+	}
+	t.end();
+});
+
+tape('rejected and disabled formulas keep their opening tags for later math', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
+		for (const boundary of ['<br>', '<!-- note -->', '<code>x</code>']) {
+			const source = wrap(`$a<b>c${boundary}d$ and $e<b>f$</b>`);
+			t.deepEqual(math(md, source), [['math_inline', 'e<b>f']], source);
+		}
+		t.deepEqual(math(md, wrap('$x<b>y$ then $a<b>c<br>d$ and $e<b>f$</b>')), [['math_inline', 'x<b>y'], ['math_inline', 'e<b>f']]);
+		t.deepEqual(math(md, wrap('$a<b>c<i>d$</i> and $e<b>f$</b>')), [['math_inline', 'e<b>f']]);
+		t.deepEqual(math(md, wrap('Before $$a<b>c<br>d$$ and $$e<b>f$$</b>')), [['math_inline_block', 'e<b>f']]);
+	}
+	t.deepEqual(math(md, '<div>$a<b>c<br>d$\n\n$e<b>f$</b>\n\n</div>'), [['math_inline', 'e<b>f']]);
+	const inline = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
+	t.deepEqual(math(inline, '<div>$$a<b>c$$ and $e<b>f$</b></div>\n'.repeat(2)), [['math_inline', 'e<b>f'], ['math_inline', 'e<b>f']]);
+	const display = mdIt({ html: true }).use(mdk, { enableMathBlockInHtml: true });
+	t.deepEqual(math(display, '<div>$a<b>c$ and $$e<b>f$$</b></div>'), [['math_inline_block', 'e<b>f']]);
+	t.end();
+});
+
 tape('compact comparisons respect enclosing tags across blank lines', t => {
 	for (const options of [{}, { enableMathInlineInHtml: true }, { enableMathBlockInHtml: true }, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);

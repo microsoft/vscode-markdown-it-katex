@@ -74,7 +74,7 @@ function matchMath(src: string, pos: number) {
     return { markup, content, end, display };
 }
 
-function inlineMath(state: StateInline, silent: boolean): boolean {
+function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolean {
     if (isLiteral(state.tokens)) {
         return false;
     }
@@ -93,7 +93,7 @@ function inlineMath(state: StateInline, silent: boolean): boolean {
         return false;
     }
     // Never consume an HTML tag as part of a formula, including a closing tag.
-    if (state.md.options.html && containsHtml(state, state.pos + match.markup.length, match.content)) {
+    if (state.md.options.html && containsHtml(state, match, matchMath, latex)) {
         return false;
     }
     if (!silent) {
@@ -365,12 +365,12 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
 
     // #region Parsing
     md.inline.ruler.after('escape', 'math_inline', (state, silent) =>
-        state.src[state.pos] === '$' && state.src[state.pos + 1] !== '$' && inlineMath(state, silent));
+        state.src[state.pos] === '$' && state.src[state.pos + 1] !== '$' && inlineMath(state, silent, latex));
     md.inline.ruler.after('escape', 'math_inline_block', (state, silent) =>
-        state.src.startsWith('$$', state.pos) && inlineMath(state, silent));
+        state.src.startsWith('$$', state.pos) && inlineMath(state, silent, latex));
     if (latex) {
         md.inline.ruler.before('escape', 'math_latex', (state, silent) =>
-            state.src[state.pos] === '\\' && inlineMath(state, silent));
+            state.src[state.pos] === '\\' && inlineMath(state, silent, latex));
     }
     if (enableBareBlocks) {
         md.inline.ruler.before('text', 'math_inline_bare_block', inlineBareBlock);
