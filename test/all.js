@@ -158,6 +158,39 @@ tape('inline formatting permits math without consuming markup or code', t => {
 	t.end();
 });
 
+tape('compact comparisons respect the enclosing formatting tag, not the last less-than sign', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
+		for (const [formula, type] of [
+			['$a<b>c$', 'math_inline'], ['$$a<b>c$$', 'math_inline_block'],
+			['\\(a<b>c\\)', 'math_inline'], ['\\[a<b>c\\]', 'math_inline_block']
+		]) {
+			const source = wrap(`<b><i>note</i> ${formula}</b>`);
+			t.deepEqual(math(md, source), [[type, 'a<b>c']], source);
+		}
+		t.deepEqual(math(md, wrap('<b>$x<y$ and $a<b>c$</b>')), [['math_inline', 'x<y'], ['math_inline', 'a<b>c']]);
+		t.deepEqual(math(md, wrap('<b>done</b> $a<b>c$</b> then $w$')), [['math_inline', 'w']]);
+	}
+	t.deepEqual(math(md, '`<b>` $a<b>c$</b>'), []);
+	t.end();
+});
+
+tape('comments split by Markdown blocks end before subsequent math and headings', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
+		for (const body of ['$x$', '$$', '\\begin{equation}']) {
+			const source = `<div>\n<!-- comment\n\n${body}\n\n-->\n\n</div>\n\n# After\n\n$y$`;
+			t.deepEqual(math(md, source), [['math_inline', 'y']], body);
+			t.match(md.render(source), /-->[\s\S]*<\/div>\n<h1>After<\/h1>/);
+		}
+		const sameLine = '<div>\n<!--\n\n$x$ --> **after** $y$\n\n</div>';
+		t.match(md.render(sameLine), /\$x\$ --> <strong>after<\/strong> <span class="katex">/);
+		t.deepEqual(math(md, '<!--\n\n$x$\n\n-->\n\n$y$'), [['math_inline', 'y']]);
+		t.deepEqual(math(md, '`<!--` $x$ `-->` and $y$'), [['math_inline', 'x'], ['math_inline', 'y']]);
+	}
+	t.end();
+});
+
 tape('protected content retains Markdown escapes, entities and HTML boundaries', t => {
 	const plain = mdIt({ html: true });
 	for (const options of [{}, htmlOptions]) {

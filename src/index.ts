@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, isLiteral, rememberBlockSource } from './html';
+import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, hasHtml, isLiteral, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -64,13 +64,8 @@ function matchMath(src: string, pos: number) {
         return;
     }
     const end = match + close.length;
-    if (dollar) {
-        const invalidClose = display
-            ? src[match - 1] === '$' && !isEscaped(src, match - 1)
-            : end < src.length && /\w/.test(src[end]);
-        if (src[end] === '$' || invalidClose) {
-            return;
-        }
+    if (dollar && (src[end] === '$' || (!display && end < src.length && /\w/.test(src[end])))) {
+        return;
     }
     const content = src.slice(start, match);
     if (!dollar && !content.trim()) {
@@ -98,7 +93,7 @@ function inlineMath(state: StateInline, silent: boolean): boolean {
         return false;
     }
     // Never consume an HTML tag as part of a formula, including a closing tag.
-    if (state.md.options.html && containsHtml(state.src, state.pos + match.markup.length, match.content)) {
+    if (state.md.options.html && containsHtml(state.src, state.pos + match.markup.length, match.content, state.tokens)) {
         return false;
     }
     if (!silent) {
@@ -110,7 +105,11 @@ function inlineMath(state: StateInline, silent: boolean): boolean {
     return true;
 }
 
-function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, continuation = false) {
+type Display = { markup: string; next: number; content: string };
+
+function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, mode: 'list'): Display | undefined;
+function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, mode: 'block' | 'probe'): Display | true | undefined;
+function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, mode: 'block' | 'probe' | 'list') {
     const pos = state.bMarks[start] + state.tShift[start];
     const bracket = latex && state.src.startsWith('\\[', pos);
     if (!bracket && !state.src.startsWith('$$', pos)) {
@@ -123,22 +122,27 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     if (match === nestedOpener) {
         return;
     }
+    // Prose or another formula after the closer belongs to the inline parser.
+    if (match !== -1 && match + 2 < first.length && first.slice(match + 2).trim()) {
+        return;
+    }
+    // Markdown-it can probe a paragraph terminator several times. Only an
+    // open-ended $$ display with possible HTML needs a boundary scan.
+    if (mode === 'probe' && !bracket && (match !== -1 || !hasHtml(state))) {
+        return true;
+    }
     if (match !== -1) {
-        // Prose or another formula after the closer belongs to the inline parser.
-        if (first.slice(match + 2).trim()) {
-            return;
-        }
         const content = first.slice(0, match).trimStart();
         if (bracket && !content) {
             return;
         }
-        return { markup, next: start + 1, content: content ? content + '\n' : '' };
+        return mode === 'probe' || { markup, next: start + 1, content: content ? content + '\n' : '' };
     }
     // Do not let a literal opener inside HTML consume blocks beyond its closing tag.
     if (closesProtectedHtml(state, first)) {
         return;
     }
-    const indent = continuation ? state.listIndent : state.blkIndent;
+    const indent = mode === 'list' ? state.listIndent : state.blkIndent;
     let next = start + 1;
     let last: string | undefined;
     for (; next < end; next++) {
@@ -167,8 +171,11 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     if (last === undefined && state.src.slice(state.bMarks[next], state.eMarks[next]).trim() === close) {
         last = '';
     }
-    if (last === undefined && (bracket || continuation)) {
+    if (last === undefined && (bracket || mode === 'list')) {
         return;
+    }
+    if (mode === 'probe' && !bracket) {
+        return true;
     }
     const content = (first.trim() ? first + '\n' : '')
         + state.getLines(start + 1, next, state.tShift[start], true)
@@ -176,10 +183,10 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     if (bracket && !content.trim()) {
         return;
     }
-    return { markup, next: last === undefined ? next : next + 1, content };
+    return mode === 'probe' || { markup, next: last === undefined ? next : next + 1, content };
 }
 
-function pushDisplay(state: StateBlock, start: number, display: NonNullable<ReturnType<typeof readDisplay>>) {
+function pushDisplay(state: StateBlock, start: number, display: Display) {
     const token = state.push('math_block', 'math', 0);
     token.block = true;
     token.content = display.content;
@@ -201,7 +208,7 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
     try {
         for (let line = start + 1; line < end && !state.isEmpty(line); line++) {
             if (state.sCount[line] < state.blkIndent && state.sCount[line] >= state.listIndent) {
-                let display = readDisplay(state, line, end, latex, true);
+                let display = readDisplay(state, line, end, latex, 'list');
                 if (display) {
                     state.parentType = parent;
                     state.md.block.tokenize(state, start, line);
@@ -209,7 +216,7 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
                         pushDisplay(state, line, display);
                         line = state.line;
                         display = line < end && state.sCount[line] >= state.listIndent && state.sCount[line] < state.blkIndent
-                            ? readDisplay(state, line, end, latex, true) : undefined;
+                            ? readDisplay(state, line, end, latex, 'list') : undefined;
                     } while (display);
                     return true;
                 }
@@ -373,11 +380,11 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
         if (enableBareBlocks && blockBareMath(state, start, end, silent)) {
             return true;
         }
-        const display = readDisplay(state, start, end, latex);
+        const display = readDisplay(state, start, end, latex, silent ? 'probe' : 'block');
         if (!display) {
             return false;
         }
-        if (!silent) {
+        if (display !== true) {
             pushDisplay(state, start, display);
         }
         return true;

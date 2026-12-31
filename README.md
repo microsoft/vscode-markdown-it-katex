@@ -159,12 +159,14 @@ const md = new MarkdownIt({ html: true }).use(mk, {
   inline and display math in **raw HTML blocks** such as `<div>...</div>`.
   Comparisons such as `<p>$x<y + z$ and $w$</p>` render both formulas.
   In compact comparisons like `$a<b>c$`, a single letter between operands
-  is treated as a variable, not an opening HTML tag.
+  is treated as a variable, not an opening HTML tag, even in
+  `<b><i>note</i> $a<b>c$</b>`.
   A comparison like `a<b and n=1` at the end of a raw HTML block leaves
   formatting and math in the next paragraph intact.
   Math is confined to text, skipping attributes, comments, `code`, `pre`,
   `script`, `style` and `textarea`. Inside these elements, even bare equations
-  stay literal. Markdown-it handles inline formatting, escapes and other
+  stay literal. A comment split across blank lines in a raw HTML block
+  keeps math literal until `-->`. Markdown-it handles inline formatting, escapes and other
   plugins such as footnotes in a single pass. The plugin does not sanitize HTML.
 
 All three options default to `false`.

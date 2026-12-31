@@ -10,7 +10,7 @@ type MatchMath = (src: string, pos: number) => {
     end: number;
 } | undefined;
 
-const hasHtml = new WeakMap<StateBlock, boolean>();
+const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
 
@@ -33,10 +33,14 @@ const markup = new RegExp([
 ].join('|'), 'gi');
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
-const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance: () => void }>();
+const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance?: () => void }>();
 
 export function closesProtectedHtml(state: StateBlock, line: string): boolean {
-    if (!state.md.options.html || !line.includes('</') || !/<\/(?:code|pre|script|style|textarea)\s*>/i.test(line)) {
+    if (!state.md.options.html || !line.includes('>')) {
+        return false;
+    }
+    const closingTag = line.includes('</') && /<\/(?:code|pre|script|style|textarea)\s*>/i.test(line);
+    if (!closingTag && !/-->|\]\]>|\?>/.test(line)) {
         return false;
     }
     // Check earlier blocks only at a potential boundary. A closing tag written
@@ -50,10 +54,15 @@ export function closesProtectedHtml(state: StateBlock, line: string): boolean {
         const token = state.tokens[context.next++];
         if (token.type === 'html_block') {
             context.html.scan(token.content);
-        } else if (token.type === 'inline' && token.content.includes('<')) {
+        } else if (token.type === 'inline') {
+            const pos = context.html.continueMarkup(token.content, 0);
+            if (pos < 0 || !token.content.includes('<', pos)) {
+                continue;
+            }
             // Use silent token boundaries so escaped tags and code spans don't
             // open an element, without running stateful inline plugins twice.
             const inline = new state.md.inline.State(token.content, state.md, state.env, []);
+            inline.pos = pos;
             while (inline.pos < inline.posMax) {
                 const start = inline.pos;
                 state.md.inline.skipToken(inline);
@@ -68,19 +77,23 @@ export function closesProtectedHtml(state: StateBlock, line: string): boolean {
             }
         }
     }
-    return context.html.protected;
+    return context.html.until ? line.includes(context.html.until) : closingTag && context.html.protected;
+}
+
+export function hasHtml(state: StateBlock): boolean {
+    if (!state.md.options.html) {
+        return false;
+    }
+    let possible = htmlPresence.get(state);
+    if (possible === undefined) {
+        possible = state.src.includes('<');
+        htmlPresence.set(state, possible);
+    }
+    return possible;
 }
 
 export function rememberBlockSource(state: StateBlock, token: Token) {
-    if (!state.md.options.html || !token.map) {
-        return;
-    }
-    let possible = hasHtml.get(state);
-    if (possible === undefined) {
-        possible = state.src.includes('<');
-        hasHtml.set(state, possible);
-    }
-    if (possible) {
+    if (token.map && hasHtml(state)) {
         // Only the block parser can strip quote/list prefixes while retaining
         // the original line breaks, including blank lines between displays.
         const [start, end] = token.map;
@@ -88,8 +101,12 @@ export function rememberBlockSource(state: StateBlock, token: Token) {
     }
 }
 
-function scanInline(tokens: Token[]) {
-    const context = inlineContexts.get(tokens);
+function scanInline(tokens: Token[], create = false) {
+    let context = inlineContexts.get(tokens);
+    if (!context && create) {
+        context = { html: new HtmlContext(), next: 0 };
+        inlineContexts.set(tokens, context);
+    }
     if (!context) {
         return;
     }
@@ -113,16 +130,15 @@ export function finishInline(tokens: Token[]): boolean {
         return false;
     }
     inlineContexts.delete(tokens);
-    context.advance();
+    context.advance?.();
     return true;
 }
 
-// A single letter between operands can be a comparison (a<b>c). Check the
-// adjacent tags as well: $a<b>c$</b> crosses markup but <b>$a<b>c$</b> does not.
+// A single letter between operands can be a comparison (a<b>c).
 const compactComparison = /(?<=[\w)\]}])<[a-z]>(?=[\w({\\])/iy;
 const pairedTag = /<([a-z])>[^<]*<\/\1\s*>/iy;
 
-function isCompactComparison(src: string, index: number): boolean {
+function isCompactComparison(src: string, index: number, context: HtmlContext | Token[]): boolean {
     compactComparison.lastIndex = index;
     if (src[index + 2] !== '>' || !compactComparison.test(src)) {
         return false;
@@ -131,19 +147,20 @@ function isCompactComparison(src: string, index: number): boolean {
     if (!pairedTag.test(src)) {
         return true;
     }
-    const previous = src.lastIndexOf('<', index - 1);
-    return previous >= 0 && src[previous + 1].toLowerCase() === src[index + 1].toLowerCase()
-        && /[\s>]/.test(src[previous + 2]);
+    // Only consult parsed tags for ambiguous pairs: $a<b>c$</b> crosses
+    // markup, but in <b><i>note</i> $a<b>c$</b> the closer belongs to the outer b.
+    const html = Array.isArray(context) ? scanInline(context, true)?.html : context;
+    return html?.singleLetterTags.at(-1) === src[index + 1].toLowerCase();
 }
 
-export function containsHtml(src: string, start: number, content: string): boolean {
+export function containsHtml(src: string, start: number, content: string, tokens: Token[]): boolean {
     if (!content.includes('<') || /^<[a-z]>$/i.test(content)) {
         return false;
     }
     const inlineTag = /<(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/gi;
     let match;
     while ((match = inlineTag.exec(content))) {
-        if (!isCompactComparison(src, start + match.index)) {
+        if (!isCompactComparison(src, start + match.index, tokens)) {
             return true;
         }
     }
@@ -154,7 +171,8 @@ export function containsHtml(src: string, start: number, content: string): boole
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
     private readonly protectedTags: string[] = [];
-    private until = '';
+    readonly singleLetterTags: string[] = [];
+    until = '';
     private tag = '';
     private quote = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
@@ -163,7 +181,20 @@ class HtmlContext {
         return !!(this.protectedTags.length || this.until || this.tag);
     }
 
-    continueTag(src: string, pos: number, requireEnd = false): number {
+    continueMarkup(src: string, pos: number): number {
+        if (!this.until) {
+            return this.continueTag(src, pos);
+        }
+        const end = src.indexOf(this.until, pos);
+        if (end < 0) {
+            return -1;
+        }
+        pos = end + this.until.length;
+        this.until = '';
+        return pos;
+    }
+
+    private continueTag(src: string, pos: number, requireEnd = false): number {
         while (this.tag && pos < src.length) {
             const char = src[pos++];
             if (this.quote) {
@@ -177,6 +208,12 @@ class HtmlContext {
                     this.protectedTags.pop();
                 } else if (/^(code|pre|script|style|textarea)$/.test(this.tag)) {
                     this.protectedTags.push(this.tag);
+                } else if (!this.protectedTags.length) {
+                    if (this.tag.length === 1 && this.tag !== '!' && src[pos - 2] !== '/') {
+                        this.singleLetterTags.push(this.tag);
+                    } else if (this.tag.length === 2 && this.tag === '/' + this.singleLetterTags.at(-1)) {
+                        this.singleLetterTags.pop();
+                    }
                 }
                 this.tag = '';
                 this.attribute = 'name';
@@ -197,15 +234,11 @@ class HtmlContext {
     scan(src: string, text?: (start: number, end: number) => void) {
         let pos = 0;
         while (pos < src.length) {
-            if (this.until) {
-                const end = src.indexOf(this.until, pos);
-                if (end < 0) {
+            if (this.until || this.tag) {
+                pos = this.continueMarkup(src, pos);
+                if (pos < 0) {
                     return;
                 }
-                pos = end + this.until.length;
-                this.until = '';
-            } else if (this.tag) {
-                pos = this.continueTag(src, pos);
             } else {
                 const top = this.protectedTags.at(-1);
                 if (top === 'script' || top === 'style' || top === 'textarea') {
@@ -227,7 +260,7 @@ class HtmlContext {
                 // An assignment may be prose ("a<b and n=1"). Use the same
                 // quote-aware scanner before committing to a text boundary.
                 while ((match = markup.exec(src))) {
-                    if (text && !top && isCompactComparison(src, match.index)) {
+                    if (text && !top && isCompactComparison(src, match.index, this)) {
                         continue;
                     }
                     if (!match[1]) {
@@ -272,7 +305,8 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
         return;
     }
     const enabled = options?.enableMathInlineInHtml || options?.enableMathBlockInHtml;
-    if (!enabled && !protectedTag.test(state.src)) {
+    const scanBlocks = enabled || state.src.includes('<!--');
+    if ((!scanBlocks || !state.tokens.some(t => t.type === 'html_block')) && !protectedTag.test(state.src)) {
         return;
     }
     const context = new HtmlContext();
@@ -300,12 +334,21 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 }
             }
             if (token.type === 'inline' && token.children) {
-                // A blank line can split a raw tag before its value or closing quote.
-                const end = context.continueTag(token.content, 0);
-                if (end) {
+                // A blank line can split an attribute or comment across Markdown blocks.
+                const until = context.until;
+                const end = context.continueMarkup(token.content, 0);
+                if (end > until.length) {
                     const prefix = new state.Token('text', '', 0);
-                    prefix.content = state.md.utils.unescapeAll(token.content.slice(0, end));
+                    prefix.content = state.md.utils.unescapeAll(token.content.slice(0, end - until.length));
                     token.children.push(prefix);
+                }
+                if (end > 0) {
+                    if (until) {
+                        // Escaping the '>' would leave the browser inside the comment.
+                        const close = new state.Token('html_inline', '', 0);
+                        close.content = until;
+                        token.children.push(close);
+                    }
                     token.content = token.content.slice(end);
                 }
                 inlineContexts.set(token.children, { html: context, next: 0, advance });
@@ -350,11 +393,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 offset = start + math.end;
             }
         } : undefined);
-        if (offset) {
-            pushHtml(src.length);
-        } else {
-            tokens.push(token);
-        }
+        pushHtml(src.length);
     }
     advance();
 }
