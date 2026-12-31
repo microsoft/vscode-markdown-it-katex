@@ -226,6 +226,35 @@ tape('only quotes starting an HTML attribute value protect its contents', t => {
 	t.end();
 });
 
+tape('inequalities in raw HTML preserve the formula and following math', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const text = '$x<y + z$ and $w$';
+	t.equal(md.render(`<p>${text}</p>`), `<p>${md.renderInline(text)}</p>`);
+	for (const [open, close, type] of [
+		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
+		['\\(', '\\)', 'math_inline'], ['\\[', '\\]', 'math_inline_block']
+	]) {
+		for (const formula of ['x<y + z', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c']) {
+			const source = `<div>${open}${formula}${close}<em>$w$</em></div>`;
+			t.deepEqual(math(md, source), [[type, formula], ['math_inline', 'w']], source);
+		}
+	}
+	t.end();
+});
+
+tape('HTML boundaries still separate math and protect literal text around inequalities', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const boundary of ['<br/>', '<input disabled>', '<span hidden title="> $attr$">', '<!-- $comment$ -->']) {
+		t.deepEqual(math(md, `<div>$x${boundary}y$ then $w$</div>`), [['math_inline', 'w']], boundary);
+	}
+	const code = '<div><code>$x<y + z$</code> $w$</div>';
+	t.equal(md.render(code), `<div><code>$x<y + z$</code> ${md.renderInline('$w$')}</div>`);
+	const split = '<div>$x<y + z$\n\n# Heading\n\n$w$\n\n</div>';
+	t.deepEqual(math(md, split), [['math_inline', 'x<y + z'], ['math_inline', 'w']]);
+	t.match(md.render(split), /<h1>Heading<\/h1>/);
+	t.end();
+});
+
 tape('raw HTML math is limited to text and each option is independent', t => {
 	const parser = options => mdIt({ html: true }).use(mdk, options);
 	const md = parser(htmlOptions);

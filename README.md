@@ -157,6 +157,7 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 - With Markdown-it's `html` enabled, ordinary inline formatting such as
   `Mean <span>$x$</span>` allows math. The two HTML options independently enable
   inline and display math in **raw HTML blocks** such as `<div>...</div>`.
+  Comparisons such as `<p>$x<y + z$ and $w$</p>` render both formulas.
   Math is confined to text, skipping attributes, comments, `code`, `pre`,
   `script`, `style` and `textarea`. Inside these elements, even bare equations
   stay literal. Markdown-it handles inline formatting, escapes and other

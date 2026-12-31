@@ -148,7 +148,9 @@ class HtmlContext {
     }
 
     scan(src: string, text?: (start: number, end: number) => void) {
-        const markup = /<(!--|!\[CDATA\[|[!?]|\/?[a-z][\w-]*(?=[\s/>]|$))/gi;
+        // After a possible tag name, require a tag end or attributes, not just
+        // whitespace as in "$x<y + z$". Leave values and split tags to continueTag.
+        const markup = /<(!--|!\[CDATA\[|[!?]|\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*(?:\s+[^\s<>/=]+\s*=|\s*(?:\/?>|$))))/gi;
         let pos = 0;
         while (pos < src.length) {
             if (this.until) {
