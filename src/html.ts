@@ -272,7 +272,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 const end = context.continueTag(token.content, 0);
                 if (end) {
                     const prefix = new state.Token('text', '', 0);
-                    prefix.content = token.content.slice(0, end);
+                    prefix.content = state.md.utils.unescapeAll(token.content.slice(0, end));
                     token.children.push(prefix);
                     token.content = token.content.slice(end);
                 }

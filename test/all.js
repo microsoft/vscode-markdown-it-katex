@@ -298,6 +298,18 @@ tape('nested protected tags can split across blank lines', t => {
 	t.end();
 });
 
+tape('split HTML attributes preserve Markdown escapes and entities', t => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const attribute of ['title="a &amp; b &#60; c"', 'title="\\* \\&amp; $attr$"']) {
+			const source = `<div>\n<code\n\n${attribute}>$x$</code></div>`;
+			t.equal(md.render(`${source}\n\n$y$`), plain.render(source) + md.render('$y$'), attribute);
+		}
+	}
+	t.end();
+});
+
 tape('raw boolean attributes keep math inside protected elements literal', t => {
 	const md = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
 	const source = '<div><code 1>$x$</code> $y$</div>';
