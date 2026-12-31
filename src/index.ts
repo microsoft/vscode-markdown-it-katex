@@ -3,7 +3,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, hasHtml, isLiteral, rememberBlockSource } from './html';
+import { closesProtectedHtml, containsHtml, decodeHtmlMath, finishInline, handleMathInHtml, hasHtml, isLiteral, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -93,13 +93,13 @@ function inlineMath(state: StateInline, silent: boolean): boolean {
         return false;
     }
     // Never consume an HTML tag as part of a formula, including a closing tag.
-    if (state.md.options.html && containsHtml(state.src, state.pos + match.markup.length, match.content, state.tokens)) {
+    if (state.md.options.html && containsHtml(state, state.pos + match.markup.length, match.content)) {
         return false;
     }
     if (!silent) {
         const token = state.push(match.display ? 'math_inline_block' : 'math_inline', 'math', 0);
         token.markup = match.markup;
-        token.content = match.content;
+        token.content = decodeHtmlMath(match.content, state.md, state.tokens);
     }
     state.pos = match.end;
     return true;

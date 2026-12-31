@@ -175,6 +175,42 @@ tape('compact comparisons respect the enclosing formatting tag, not the last les
 	t.end();
 });
 
+tape('compact comparisons only yield to matching HTML tags', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
+		for (const tail of ['<i>note</i></b>', '<!-- note --></B>', '<b>nested</b></b>']) {
+			const source = wrap(`$a<b>c$${tail} then $x$`);
+			t.deepEqual(math(md, source), [['math_inline', 'x']], source);
+		}
+		for (const tail of ['<b>note</b>', '<!-- </b> -->', '<i title="</b>">note</i>']) {
+			const source = wrap(`$a<b>c$${tail}`);
+			t.deepEqual(math(md, source), [['math_inline', 'a<b>c']], source);
+		}
+		t.deepEqual(math(md, wrap('<b>$a<b>c$<i>note</i></b>')), [['math_inline', 'a<b>c']]);
+		t.deepEqual(math(md, wrap('$$a<b>c$$<i>note</i></b>')), []);
+		t.deepEqual(math(md, wrap('$a<b>c$ and $d<i>e$<em>note</em></i> then $f<b>g$')), [['math_inline', 'a<b>c'], ['math_inline', 'f<b>g']]);
+	}
+	for (const tail of ['`</b>`', '\\</b>']) {
+		t.deepEqual(math(md, `$a<b>c$ ${tail}`), [['math_inline', 'a<b>c']]);
+	}
+	t.deepEqual(math(md, '<div><b>\n\n$a<b>c$<i>note</i></b>\n\n</div>'), [['math_inline', 'a<b>c']]);
+	t.end();
+});
+
+tape('HTML math decodes character references once without unescaping TeX', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const inline = String.raw`\{a\} &lt; b \text{A \& B}`;
+	const display = String.raw`\begin{aligned}a&amp;=b\\c&amp;=d\end{aligned}`;
+	const source = `<div>$${inline}$ and $$${display}$$</div>`;
+	const expected = String.raw`$\{a\} < b \text{A \& B}$ and $$\begin{aligned}a&=b\\c&=d\end{aligned}$$`;
+	t.equal(md.render(source), `<div>${md.renderInline(expected)}</div>`);
+	t.deepEqual(math(md, '<p>\\(a &#60; b\\) and \\[c &#x3E; d\\]</p>'), [['math_inline', 'a < b'], ['math_inline_block', 'c > d']]);
+	t.deepEqual(math(md, '<div>$a &amp;lt; b$</div>'), [['math_inline', 'a &lt; b']]);
+	t.deepEqual(math(md, 'Mean <span>$a &lt; b$</span> then $a &lt; b$'), [['math_inline', 'a < b'], ['math_inline', 'a &lt; b']]);
+	t.deepEqual(math(md, '<div>\n\n$$\na &lt; b\n$$\n\n</div>'), [['math_block', 'a < b']]);
+	t.end();
+});
+
 tape('comments split by Markdown blocks end before subsequent math and headings', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });

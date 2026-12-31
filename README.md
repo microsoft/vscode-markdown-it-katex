@@ -158,6 +158,9 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 Math delimiters must pair within the same text segment. For example,
 `<div title="$x$">$y$</div>` renders only `y` as math. Formulas stay literal
 in attributes, comments, `code`, `pre`, `script`, `style` and `textarea`.
+Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. A
+comparison such as `$a<b>c$` is math unless the `<b>` opens a matching HTML
+element, as in `$a<b>c$<i>note</i></b>`.
 Only enable raw HTML for trusted input.
 
 ## Math Syntax Support

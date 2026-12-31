@@ -1,5 +1,6 @@
 import type StateCore from 'markdown-it/lib/rules_core/state_core';
 import type StateBlock from 'markdown-it/lib/rules_block/state_block';
+import type StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
 
@@ -31,6 +32,9 @@ const markup = new RegExp([
     `(?<=\\n[ \\t]*)(?:${protectedTag.source}(?=${splitAttributes.source})|${assignedTag.source})`,
     `(${assignedTag.source})`,
 ].join('|'), 'gi');
+const rawLookahead = new RegExp(markup);
+const inlineLookahead = new RegExp(/\\[\\`<]|`/.source + '|' + markup.source, 'gi');
+const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance?: () => void }>();
@@ -124,6 +128,16 @@ export function isLiteral(tokens: Token[]): boolean {
     return scanInline(tokens)?.html.protected ?? false;
 }
 
+export function decodeHtmlMath(content: string, md: StateCore['md'], tokens?: Token[]): string {
+    if (!content.includes('&') || (tokens && (!md.options.html || !scanInline(tokens, true)?.html.openTags.length))) {
+        return content;
+    }
+    // With backslashes, unescaping the whole formula would strip TeX escapes such as \{ and \\.
+    return content.includes('\\')
+        ? content.replace(/&[a-z#][a-z0-9]{1,31};/gi, md.utils.unescapeAll)
+        : md.utils.unescapeAll(content);
+}
+
 export function finishInline(tokens: Token[]): boolean {
     const context = scanInline(tokens);
     if (!context) {
@@ -136,31 +150,78 @@ export function finishInline(tokens: Token[]): boolean {
 
 // A single letter between operands can be a comparison (a<b>c).
 const compactComparison = /(?<=[\w)\]}])<[a-z]>(?=[\w({\\])/iy;
-const pairedTag = /<([a-z])>[^<]*<\/\1\s*>/iy;
+const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
-function isCompactComparison(src: string, index: number, context: HtmlContext | Token[]): boolean {
+function isCompactComparison(src: string, index: number): boolean {
     compactComparison.lastIndex = index;
-    if (src[index + 2] !== '>' || !compactComparison.test(src)) {
-        return false;
-    }
-    pairedTag.lastIndex = index;
-    if (!pairedTag.test(src)) {
-        return true;
-    }
-    // Only consult parsed tags for ambiguous pairs: $a<b>c$</b> crosses
-    // markup, but in <b><i>note</i> $a<b>c$</b> the closer belongs to the outer b.
-    const html = Array.isArray(context) ? scanInline(context, true)?.html : context;
-    return html?.singleLetterTags.at(-1) === src[index + 1].toLowerCase();
+    return src[index + 2] === '>' && compactComparison.test(src);
 }
 
-export function containsHtml(src: string, start: number, content: string, tokens: Token[]): boolean {
+class TagPairs {
+    private absent = '';
+    private paired?: Set<number>;
+
+    has(src: string, index: number, context: HtmlContext | StateInline): boolean {
+        if (this.paired) {
+            return this.paired.has(index);
+        }
+        // Check each letter at most once. Most inequalities have no possible closer.
+        const name = src[index + 1].toLowerCase();
+        if (this.absent.includes(name)) {
+            return false;
+        }
+        if (!src.includes('</' + name) && !src.includes('</' + name.toUpperCase())) {
+            this.absent += name;
+            return false;
+        }
+
+        // Index the run once. In <b>$a<b>c$</b> the outer b claims the closer;
+        // in $a<b>c$<i>note</i></b> only the ambiguous opening tag can claim it.
+        const paired = new Set<number>();
+        const candidates = new Map<string, number[]>();
+        const outer = context instanceof HtmlContext ? context : scanInline(context.tokens, true)?.html;
+        const probe = new HtmlContext((tag, end) => {
+            if (tag.length === 1 && isCompactComparison(src, end - 3)) {
+                const positions = candidates.get(tag) ?? [];
+                positions.push(end - 3);
+                candidates.set(tag, positions);
+                return true;
+            }
+            if (tag.length === 2 && tag[0] === '/' && probe.openTags.at(-1) !== tag[1]) {
+                const opener = candidates.get(tag[1])?.pop();
+                if (opener !== undefined) {
+                    paired.add(opener);
+                }
+            }
+            return false;
+        }, outer?.openTags.slice());
+        const inline = context instanceof HtmlContext ? undefined : new context.md.inline.State(src, context.md, context.env, []);
+        probe.scan(src, undefined, inline, index);
+        this.paired = paired;
+        return paired.has(index);
+    }
+}
+
+export function containsHtml(state: StateInline, start: number, content: string): boolean {
     if (!content.includes('<') || /^<[a-z]>$/i.test(content)) {
         return false;
     }
     const inlineTag = /<(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/gi;
     let match;
     while ((match = inlineTag.exec(content))) {
-        if (!isCompactComparison(src, start + match.index, tokens)) {
+        const index = start + match.index;
+        if (!isCompactComparison(state.src, index)) {
+            return true;
+        }
+        if (state.src.indexOf('<', index + 3) < 0) {
+            continue;
+        }
+        let pairs = inlinePairs.get(state);
+        if (!pairs) {
+            pairs = new TagPairs();
+            inlinePairs.set(state, pairs);
+        }
+        if (pairs.has(state.src, index, state)) {
             return true;
         }
     }
@@ -171,11 +232,12 @@ export function containsHtml(src: string, start: number, content: string, tokens
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
     private readonly protectedTags: string[] = [];
-    readonly singleLetterTags: string[] = [];
     until?: RegExp;
     private tag = '';
     private quote = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
+
+    constructor(private readonly onTag?: (tag: string, end: number) => boolean, readonly openTags: string[] = []) {}
 
     get protected(): boolean {
         return !!(this.protectedTags.length || this.until || this.tag);
@@ -206,11 +268,13 @@ class HtmlContext {
                     this.protectedTags.pop();
                 } else if (/^(code|pre|script|style|textarea)$/.test(this.tag)) {
                     this.protectedTags.push(this.tag);
-                } else if (!this.protectedTags.length) {
-                    if (this.tag.length === 1 && this.tag !== '!' && src[pos - 2] !== '/') {
-                        this.singleLetterTags.push(this.tag);
-                    } else if (this.tag.length === 2 && this.tag === '/' + this.singleLetterTags.at(-1)) {
-                        this.singleLetterTags.pop();
+                } else if (!this.protectedTags.length && !this.onTag?.(this.tag, pos)) {
+                    if (this.tag[0] === '/') {
+                        if (this.tag.slice(1) === this.openTags.at(-1)) {
+                            this.openTags.pop();
+                        }
+                    } else if (this.tag !== '!' && src[pos - 2] !== '/' && !voidTag.test(this.tag)) {
+                        this.openTags.push(this.tag);
                     }
                 }
                 this.tag = '';
@@ -229,8 +293,9 @@ class HtmlContext {
         return pos;
     }
 
-    scan(src: string, text?: (start: number, end: number) => void) {
-        let pos = 0;
+    scan(src: string, text?: (start: number, end: number) => void, inline?: StateInline, pos = 0) {
+        const pattern = inline ? inlineLookahead : this.onTag ? rawLookahead : markup;
+        let pairs: TagPairs | undefined;
         while (pos < src.length) {
             if (this.until || this.tag) {
                 pos = this.continueMarkup(src, pos);
@@ -253,21 +318,30 @@ class HtmlContext {
                     pos = close.lastIndex;
                     continue;
                 }
-                markup.lastIndex = pos;
+                pattern.lastIndex = pos;
                 let match;
                 // An assignment may be prose ("a<b and n=1"). Use the same
                 // quote-aware scanner before committing to a text boundary.
-                while ((match = markup.exec(src))) {
-                    if (text && !top && isCompactComparison(src, match.index, this)) {
+                while ((match = pattern.exec(src))) {
+                    if (inline && match[0][0] !== '<') {
+                        inline.pos = match.index;
+                        inline.md.inline.skipToken(inline);
+                        pattern.lastIndex = inline.pos;
                         continue;
+                    }
+                    if (text && !top && isCompactComparison(src, match.index)) {
+                        pairs ??= new TagPairs();
+                        if (!pairs.has(src, match.index, this)) {
+                            continue;
+                        }
                     }
                     if (!match[1]) {
                         break;
                     }
                     this.tag = match[1].slice(1).toLowerCase();
-                    const end = this.continueTag(src, markup.lastIndex, true);
+                    const end = this.continueTag(src, pattern.lastIndex, true);
                     if (!this.tag) {
-                        markup.lastIndex = end;
+                        pattern.lastIndex = end;
                         break;
                     }
                     this.tag = this.quote = '';
@@ -279,7 +353,7 @@ class HtmlContext {
                 if (!match) {
                     return;
                 }
-                pos = markup.lastIndex;
+                pos = pattern.lastIndex;
                 if (match[1]) {
                     continue;
                 }
@@ -333,6 +407,8 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     token.tag = token.markup = '';
                     token.children = [];
                 }
+            } else if (token.type === 'math_block' && context.openTags.length) {
+                token.content = decodeHtmlMath(token.content, state.md);
             }
             if (token.type === 'inline' && token.children) {
                 // A blank line can split an attribute or comment across Markdown blocks.
@@ -390,7 +466,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 part.level = token.level;
                 part.block = true;
                 part.markup = math.markup;
-                part.content = math.content;
+                part.content = decodeHtmlMath(math.content, state.md);
                 tokens.push(part);
                 offset = start + math.end;
             }
