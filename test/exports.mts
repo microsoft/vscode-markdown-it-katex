@@ -1,3 +1,8 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See LICENSE in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
 import MarkdownIt from 'markdown-it';
 import mk, { type MarkdownKatexOptions } from '@vscode/markdown-it-katex';
 import cjs = require('@vscode/markdown-it-katex');
