@@ -98,7 +98,7 @@ function inlineMath(state: StateInline, silent: boolean): boolean {
         return false;
     }
     // Never consume an HTML tag as part of a formula, including a closing tag.
-    if (state.md.options.html && containsHtml(match.content)) {
+    if (state.md.options.html && containsHtml(state.src, state.pos + match.markup.length, match.content)) {
         return false;
     }
     if (!silent) {

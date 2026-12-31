@@ -117,11 +117,37 @@ export function finishInline(tokens: Token[]): boolean {
     return true;
 }
 
-// Require tag/attribute syntax, not just angle brackets around a comparison
-// such as P(X<a | Y>b). A single bracketed variable is also common in TeX.
-export function containsHtml(content: string): boolean {
-    return content.includes('<') && !/^<[a-z]>$/i.test(content)
-        && /<(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/i.test(content);
+// A single letter between operands can be a comparison (a<b>c). Check the
+// adjacent tags as well: $a<b>c$</b> crosses markup but <b>$a<b>c$</b> does not.
+const compactComparison = /(?<=[\w)\]}])<[a-z]>(?=[\w({\\])/iy;
+const pairedTag = /<([a-z])>[^<]*<\/\1\s*>/iy;
+
+function isCompactComparison(src: string, index: number): boolean {
+    compactComparison.lastIndex = index;
+    if (src[index + 2] !== '>' || !compactComparison.test(src)) {
+        return false;
+    }
+    pairedTag.lastIndex = index;
+    if (!pairedTag.test(src)) {
+        return true;
+    }
+    const previous = src.lastIndexOf('<', index - 1);
+    return previous >= 0 && src[previous + 1].toLowerCase() === src[index + 1].toLowerCase()
+        && /[\s>]/.test(src[previous + 2]);
+}
+
+export function containsHtml(src: string, start: number, content: string): boolean {
+    if (!content.includes('<') || /^<[a-z]>$/i.test(content)) {
+        return false;
+    }
+    const inlineTag = /<(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/gi;
+    let match;
+    while ((match = inlineTag.exec(content))) {
+        if (!isCompactComparison(src, start + match.index)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Markdown can split one HTML element into several blocks at blank lines.
@@ -200,7 +226,13 @@ class HtmlContext {
                 let match;
                 // An assignment may be prose ("a<b and n=1"). Use the same
                 // quote-aware scanner before committing to a text boundary.
-                while ((match = markup.exec(src)) && match[1]) {
+                while ((match = markup.exec(src))) {
+                    if (text && !top && isCompactComparison(src, match.index)) {
+                        continue;
+                    }
+                    if (!match[1]) {
+                        break;
+                    }
                     this.tag = match[1].slice(1).toLowerCase();
                     const end = this.continueTag(src, markup.lastIndex, true);
                     if (!this.tag) {

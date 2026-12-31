@@ -158,6 +158,8 @@ const md = new MarkdownIt({ html: true }).use(mk, {
   `Mean <span>$x$</span>` allows math. The two HTML options independently enable
   inline and display math in **raw HTML blocks** such as `<div>...</div>`.
   Comparisons such as `<p>$x<y + z$ and $w$</p>` render both formulas.
+  In compact comparisons like `$a<b>c$`, a single letter between operands
+  is treated as a variable, not an opening HTML tag.
   A comparison like `a<b and n=1` at the end of a raw HTML block leaves
   formatting and math in the next paragraph intact.
   Math is confined to text, skipping attributes, comments, `code`, `pre`,

@@ -10,6 +10,7 @@
 - Fixed math inside inline formatting tags. Raw HTML math now follows Markdown delimiter rules, skips markup and protected elements, and avoids repeated scans of long blocks.
 - Preserved the original source map when rendering math in raw HTML so preview markers no longer split paragraphs.
 - Fixed quotes in unquoted HTML attributes suppressing later math and unmatched displays or bare `\begin` environments in code swallowing subsequent Markdown blocks.
+- Kept compact comparisons such as `$a<b>c$` inside formulas when HTML is enabled.
 - Fixed comparisons such as `$x<y + z$` and `a<b and n=1` being mistaken for tags and suppressing later formulas or Markdown after a raw HTML block.
 - Kept math literal in raw HTML attributes and protected elements, including nested tags such as `<code @once>` and `<code [disabled]>` split across blank lines. Attribute text after the split preserves Markdown escapes and HTML entities.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.

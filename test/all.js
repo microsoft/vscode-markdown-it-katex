@@ -147,8 +147,12 @@ tape('inline formatting permits math without consuming markup or code', t => {
 		t.deepEqual(math(md, '<span>$x</span> and $y$'), [['math_inline', 'y']]);
 		t.deepEqual(math(md, '<code><em>$x$</em> $$y$$ \\(z\\)</code> `${a}`'), []);
 		t.deepEqual(math(md, '`<code>` <span>$a<b$</span>'), [['math_inline', 'a<b']]);
-		for (const formula of ['P(X<a | Y>b)', 'x<y \\implies z>0', '<x>']) {
+		for (const formula of ['P(X<a | Y>b)', 'x<y \\implies z>0', '<x>', 'a<b>c', '0<X>1']) {
 			t.deepEqual(math(md, `$${formula}$`), [['math_inline', formula]]);
+		}
+		t.deepEqual(math(md, '<b>$a<b>c$</b> then $w$'), [['math_inline', 'a<b>c'], ['math_inline', 'w']]);
+		for (const text of ['$x<b>bold</b>y$', '$x<br>y$', '$x<i title="t">y$', '$a<b>c$</b>']) {
+			t.deepEqual(math(md, text), [], text);
 		}
 	}
 	t.end();
@@ -251,7 +255,7 @@ tape('inequalities in raw HTML preserve the formula and following math', t => {
 		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
 		['\\(', '\\)', 'math_inline'], ['\\[', '\\]', 'math_inline_block']
 	]) {
-		for (const formula of ['x<y + z', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c', 'a<b and n=1', 'x\n<y + z', 'a<b \\land n=1 \\land y>z']) {
+		for (const formula of ['x<y + z', 'a<b>c', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c', 'a<b and n=1', 'x\n<y + z', 'a<b \\land n=1 \\land y>z']) {
 			const source = `<div>${open}${formula}${close}<em>$w$</em></div>`;
 			t.deepEqual(math(md, source), [[type, formula], ['math_inline', 'w']], source);
 		}
@@ -261,9 +265,10 @@ tape('inequalities in raw HTML preserve the formula and following math', t => {
 
 tape('HTML boundaries still separate math and protect literal text around inequalities', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
-	for (const boundary of ['<br/>', '<input disabled>', '<span hidden title="> $attr$">', '<!-- $comment$ -->']) {
+	for (const boundary of ['<br/>', '<b>bold</b>', '<input disabled>', '<span hidden title="> $attr$">', '<!-- $comment$ -->']) {
 		t.deepEqual(math(md, `<div>$x${boundary}y$ then $w$</div>`), [['math_inline', 'w']], boundary);
 	}
+	t.deepEqual(math(md, '<div>$x<i>y$</i> then $w$</div>'), [['math_inline', 'w']]);
 	const code = '<div><code>$x<y + z$</code> $w$</div>';
 	t.equal(md.render(code), `<div><code>$x<y + z$</code> ${md.renderInline('$w$')}</div>`);
 	const split = '<div>$x<y + z$\n\n# Heading\n\n$w$\n\n</div>';
