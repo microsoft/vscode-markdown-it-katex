@@ -29,7 +29,7 @@
     "scripts": {
         "compile": "tsc -p .",
         "watch": "tsc -p . -watch",
-        "test": "node test/all.js && tsc --noEmit --strict --module Node16 --target ES2022 test/exports.mts",
+        "test": "node test/all.js && node test/angles.js && tsc --noEmit --strict --module Node16 --target ES2022 test/exports.mts",
         "test-render": "node test/test-render.js test/test.md > test/out.html"
     },
     "engines": {

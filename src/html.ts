@@ -173,7 +173,7 @@ const htmlNames = [
     'samp|script|search|section|select|selectedcontent|slot|small|spacer|span|strike|strong|style|sub|summary|sup|svg',
     'table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|tt|ul|var|video|xmp',
 ].join('|');
-const angle = new RegExp(`<(?!(?:${htmlNames})>)[a-z][a-z0-9]*>`, 'i');
+const angle = new RegExp(`<(?!(?:${htmlNames})[ \\t]*>)[a-z][a-z0-9]*[ \\t]*>`, 'i');
 const angleAt = new RegExp(angle, 'iy');
 const inlineMarkup = /<(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/;
 const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
@@ -182,7 +182,7 @@ const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
 function angleName(src: string, index: number): string | undefined {
     angleAt.lastIndex = index;
-    return angleAt.exec(src)?.[0].slice(1, -1).toLowerCase();
+    return angleAt.exec(src)?.[0].slice(1, -1).trimEnd().toLowerCase();
 }
 
 type AngleFormula = { end: number; tags: string[] };

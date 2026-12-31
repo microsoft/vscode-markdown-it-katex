@@ -32,6 +32,15 @@ node test/compatibility.js spec.json path/to/markdown-it/test/fixtures/markdown-
 This compares the installed markdown-it renderer with the plugin in its default
 configuration and with both raw HTML math options enabled.
 
+`npm test` also generates TeX angles with independent spacing at each token
+boundary. It checks the formula and display mode against HTML-disabled parsing
+and genuine HTML tags against plain markdown-it. To compare the dollar forms
+with a compiled checkout of `main` as well, run:
+
+```bash
+node test/angles.js path/to/main/dist/index.js
+```
+
 ## Usage
 
 Install markdown-it
@@ -173,7 +182,8 @@ Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
 Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Bare identifiers
-in angle brackets, such as `$a <b> c$`, `$a<bc>d$`, `$<xy>$` and `$a<x1>b$`,
+in angle brackets can include spaces or tabs before `>`. Expressions such as
+`$a <b> c$`, `$a<b >c$`, `$<x >^2$`, `$a<bc>d$`, `$<xy>$` and `$a<x1>b$`
 are math unless they open a matching HTML element in the same text block,
 as in `$a<b>c$<i>note</i></b>`. Multi-letter HTML elements such as `<br>`
 and `<span>` are boundaries. Tag matching sees formatting in link labels,

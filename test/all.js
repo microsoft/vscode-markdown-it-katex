@@ -227,7 +227,7 @@ tape('angle formulas preserve Markdown and HTML around them', t => {
 	const mathOnly = mdIt().use(mdk, htmlOptions);
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	for (const [open, close] of [['$', '$'], ['$$', '$$'], ['\\(', '\\)'], ['\\[', '\\]']]) {
-		for (const expr of ['a<b>c', 'a<bc>d', '<xy>', 'a<x1>b', '<AbC>+<x>', 'x<y_1>z', '[0,a<b>c)']) {
+		for (const expr of ['a<b>c', 'a<bc>d', '<xy>', 'a<x1>b', '<AbC>+<x>', 'x<y_1>z', '[0,a<b>c)', 'a<b >c', '<x >^2', '<AbC \t >+<x1 >']) {
 			const formula = open + expr + close;
 			const expected = mathOnly.renderInline(formula);
 			for (const template of [

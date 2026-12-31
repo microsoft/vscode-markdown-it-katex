@@ -7,7 +7,7 @@
 - Changed displays embedded in paragraphs or HTML to use `span.katex-block` instead of nesting paragraphs.
 - Stopped interpreting common jQuery expressions and shell `$#` variables as inline math.
 - Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags.
-- Distinguished comparisons and angle-bracket expressions such as `$a <b> c$`, `$a<bc>d$` and `$<a_n>$` from HTML tags, including inside formatted link labels and next to reference images.
+- Distinguished comparisons and angle-bracket expressions such as `$a<b >c$`, `$<x >^2$`, `$a<bc>d$` and `$<a_n>$` from HTML tags, including inside formatted link labels and next to reference images.
 - Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
 - Protected dollar signs in raw HTML attributes, including dotted custom elements and boolean attribute names.
