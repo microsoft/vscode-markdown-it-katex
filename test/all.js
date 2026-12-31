@@ -223,6 +223,7 @@ tape('only quotes starting an HTML attribute value protect its contents', t => {
 	}
 	t.deepEqual(math(md, `<div title = 'a > $x$'> $y$</div>`), [['math_inline', 'y']]);
 	t.deepEqual(math(md, `<div title=\n\n"a > $x$"> $y$</div>\n\n$z$`), [['math_inline', 'y'], ['math_inline', 'z']]);
+	t.deepEqual(math(md, `<div>\n  <span 1 title=\n\n"a > $x$"> $y$</span></div>`), [['math_inline', 'y']]);
 	t.end();
 });
 
@@ -230,11 +231,12 @@ tape('inequalities in raw HTML preserve the formula and following math', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	const text = '$x<y + z$ and $w$';
 	t.equal(md.render(`<p>${text}</p>`), `<p>${md.renderInline(text)}</p>`);
+	t.deepEqual(math(md, '<div>$x<y + z$ if $n=1$ and $y>z$</div>'), [['math_inline', 'x<y + z'], ['math_inline', 'n=1'], ['math_inline', 'y>z']]);
 	for (const [open, close, type] of [
 		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
 		['\\(', '\\)', 'math_inline'], ['\\[', '\\]', 'math_inline_block']
 	]) {
-		for (const formula of ['x<y + z', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c']) {
+		for (const formula of ['x<y + z', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c', 'a<b and n=1', 'x\n<y + z', 'a<b \\land n=1 \\land y>z']) {
 			const source = `<div>${open}${formula}${close}<em>$w$</em></div>`;
 			t.deepEqual(math(md, source), [[type, formula], ['math_inline', 'w']], source);
 		}
@@ -258,13 +260,38 @@ tape('HTML boundaries still separate math and protect literal text around inequa
 tape('comparisons at the end of an HTML block leave the next paragraph intact', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	const paragraph = '**Bold** and $z$';
-	for (const comparison of ['x<y', 'x<y in this case']) {
+	for (const comparison of ['x<y', 'x<y in this case', 'a<b and n=1']) {
 		const block = `<details>\nShow if ${comparison}`;
 		t.equal(md.render(`${block}\n\n${paragraph}`), `${block}\n${md.render(paragraph)}`);
 	}
 	const split = `<div hidden\n\ntitle="a > $x$"> ${paragraph}</div>`;
 	t.deepEqual(math(md, split), [['math_inline', 'z']]);
 	t.match(md.render(split), /<strong>Bold<\/strong>/);
+	t.end();
+});
+
+tape('raw attributes before assignments stay outside math', t => {
+	const md = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
+	for (const attrs of [
+		'1 title="$attr$"', '@click title="a > $attr$"', '[disabled] title="a < b $attr$"',
+		'foo$ title="$attr$"', `1 title=it's data-x="$attr$"`
+	]) {
+		const start = `<div><span ${attrs}>`;
+		t.equal(md.render(`${start}$y$</span></div>`), `${start}${md.renderInline('$y$')}</span></div>`);
+	}
+	t.end();
+});
+
+tape('nested protected tags can split across blank lines', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<div>\n<code\n\nclass="sample">$x$</code></div>';
+		t.deepEqual(math(md, source), []);
+		for (const tag of ['code', 'pre', 'script', 'style', 'textarea']) {
+			const nested = `<div>\n  <${tag}\n\ntitle="> $attr$">$x$</${tag}></div>`;
+			t.deepEqual(math(md, `${nested}\n\n$z$`), [['math_inline', 'z']], tag);
+		}
+	}
 	t.end();
 });
 

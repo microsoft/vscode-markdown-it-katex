@@ -14,15 +14,23 @@ const hasHtml = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
 
-// Within text, require a tag end or attribute assignment: a block can end
-// with "x<y". Markdown-it's own block opener can split before the first "=".
-const tag = /<\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*(?:\s+[^\s<>/=]+\s*=|\s*\/?>))/;
+// Without an assignment, keep boolean names conservative so "<a | Y>" in
+// TeX isn't markup. Protected tags also accept raw names such as "<code 1>".
+const tag = /<\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/;
+const rawAttributes = /(?:\s+[^\s"'<>/=]+)+\s*\/?>/;
+// A quoted value disambiguates unusual names. Otherwise don't scan through
+// TeX commands, delimiters or operators looking for "=".
+const assignedTag = /<[a-z][\w-]*(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/;
+// Only carry a nested opener across blocks when it starts a line and has
+// attribute syntax or a protected name. Matching all names splits "$$x\n<y + z$$".
 const blockOpener = /(?<=^[ \t]*)<[a-z][\w-]*(?=\s)/;
-// Allow raw boolean names like "1" only on protected elements, so that
-// "<a | Y>" in TeX is not mistaken for markup.
-const rawAttributes = /(?:\s+[^\s"'<>/=]+)+\s*(?:\/?>|=)/;
-const markup = new RegExp(
-    `<!--|<!\\[CDATA\\[|<[!?]|${tag.source}|${blockOpener.source}|${protectedTag.source}(?=${rawAttributes.source})`, 'gi');
+const splitAttributes = /(?:[ \t]+[\w.:-]+)*[ \t]*\n/;
+const markup = new RegExp([
+    /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
+    `${protectedTag.source}(?=${rawAttributes.source})`,
+    `(?<=\\n[ \\t]*)(?:${protectedTag.source}(?=${splitAttributes.source})|${assignedTag.source})`,
+    `(${assignedTag.source})`,
+].join('|'), 'gi');
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance: () => void }>();
@@ -129,13 +137,15 @@ class HtmlContext {
         return !!(this.protectedTags.length || this.until || this.tag);
     }
 
-    continueTag(src: string, pos: number): number {
+    continueTag(src: string, pos: number, requireEnd = false): number {
         while (this.tag && pos < src.length) {
             const char = src[pos++];
             if (this.quote) {
                 if (char === this.quote) {
                     this.quote = '';
                 }
+            } else if (requireEnd && char === '<') {
+                break;
             } else if (char === '>') {
                 if (this.tag === '/' + this.protectedTags.at(-1)) {
                     this.protectedTags.pop();
@@ -187,7 +197,19 @@ class HtmlContext {
                     continue;
                 }
                 markup.lastIndex = pos;
-                const match = markup.exec(src);
+                let match;
+                // An assignment may be prose ("a<b and n=1"). Use the same
+                // quote-aware scanner before committing to a text boundary.
+                while ((match = markup.exec(src)) && match[1]) {
+                    this.tag = match[1].slice(1).toLowerCase();
+                    const end = this.continueTag(src, markup.lastIndex, true);
+                    if (!this.tag) {
+                        markup.lastIndex = end;
+                        break;
+                    }
+                    this.tag = this.quote = '';
+                    this.attribute = 'name';
+                }
                 if (!top && text && pos < (match?.index ?? src.length)) {
                     text(pos, match?.index ?? src.length);
                 }
@@ -195,6 +217,9 @@ class HtmlContext {
                     return;
                 }
                 pos = markup.lastIndex;
+                if (match[1]) {
+                    continue;
+                }
                 switch (match[0]) {
                     case '<!--':
                         // The closing "-->" can overlap the opener in <!--> and <!--->.
