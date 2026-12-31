@@ -7,7 +7,7 @@
 - Changed displays embedded in paragraphs or HTML to use `span.katex-block` instead of nesting paragraphs.
 - Stopped interpreting common jQuery expressions and shell `$#` variables as inline math.
 - Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags.
-- Distinguished compact inequalities from HTML tags across nested formatting, comments and blank lines. Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
+- Distinguished inequalities such as `$a<b> c$` and `$a<b>-c$` from HTML tags across nested formatting, comments and blank lines. Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
 - Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown.
 - Preserved the source map of each raw HTML block containing math so preview markers no longer split paragraphs.

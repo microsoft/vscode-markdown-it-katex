@@ -147,7 +147,7 @@ tape('inline formatting permits math without consuming markup or code', t => {
 		t.deepEqual(math(md, '<span>$x</span> and $y$'), [['math_inline', 'y']]);
 		t.deepEqual(math(md, '<code><em>$x$</em> $$y$$ \\(z\\)</code> `${a}`'), []);
 		t.deepEqual(math(md, '`<code>` <span>$a<b$</span>'), [['math_inline', 'a<b']]);
-		for (const formula of ['P(X<a | Y>b)', 'x<y \\implies z>0', '<x>', 'a<b>c', '0<X>1']) {
+		for (const formula of ['P(X<a | Y>b)', 'x<y \\implies z>0', '<x>', 'a<b>c', '0<X>1', 'a<b> c', 'a<b>-c', 'a<b> - c']) {
 			t.deepEqual(math(md, `$${formula}$`), [['math_inline', formula]]);
 		}
 		t.deepEqual(math(md, '<b>$a<b>c$</b> then $w$'), [['math_inline', 'a<b>c'], ['math_inline', 'w']]);
@@ -178,6 +178,10 @@ tape('compact comparisons respect the enclosing formatting tag, not the last les
 tape('compact comparisons only yield to matching HTML tags', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
+		for (const formula of ['a<b> c', 'a<b>-c']) {
+			t.deepEqual(math(md, wrap(`Before $$${formula}$$ after`)), [['math_inline_block', formula]]);
+			t.deepEqual(math(md, wrap(`$${formula}$<i>note</i></b>`)), []);
+		}
 		for (const tail of ['<i>note</i></b>', '<!-- note --></B>', '<b>nested</b></b>']) {
 			const source = wrap(`$a<b>c$${tail} then $x$`);
 			t.deepEqual(math(md, source), [['math_inline', 'x']], source);
@@ -203,6 +207,7 @@ tape('compact comparisons respect enclosing tags across blank lines', t => {
 		t.deepEqual(math(md, source), [['math_inline', 'a<b>c']]);
 		t.deepEqual(math(md, `${source}\n\n<!-- note -->`), [['math_inline', 'a<b>c']]);
 		t.deepEqual(math(md, 'Before <b>\n\n$a<b>c$<i>note</i></b> after'), [['math_inline', 'a<b>c']]);
+		t.deepEqual(math(md, 'Before <b>\n\n$a<b> -c$<i>note</i></b> after'), [['math_inline', 'a<b> -c']]);
 		t.deepEqual(math(md, 'Before <B class="bold">\n\n$$a<b>c$$</B> after'), [['math_inline_block', 'a<b>c']]);
 		t.deepEqual(math(md, 'Before <b>done</b>\n\n$a<b>c$<i>note</i></b> after'), []);
 	}

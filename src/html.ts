@@ -150,7 +150,7 @@ export function finishInline(tokens: Token[]): boolean {
 }
 
 // A single letter between operands can be a comparison (a<b>c).
-const compactComparison = /(?<=[\w)\]}])<[a-z]>(?=[\w({\\])/iy;
+const compactComparison = /(?<=[\w)\]}])<[a-z]>(?=\s*(?:-\s*)?[\w({\\])/iy;
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
 function isCompactComparison(src: string, index: number): boolean {
