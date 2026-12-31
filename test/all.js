@@ -213,6 +213,13 @@ tape('compact comparisons respect enclosing tags across blank lines', t => {
 	}
 	const md = mdIt({ html: true }).use(mdk, { enableLatexDelimiters: true });
 	t.deepEqual(math(md, 'Before <i>\n\n\\(x<y>z\\) and \\(a<i>c\\)</i> after'), [['math_inline', 'x<y>z'], ['math_inline', 'a<i>c']]);
+	const raw = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const text of ['Some<b> bold text', 'Some<b>-text']) {
+		t.deepEqual(math(raw, `<div>${text}\n\n$a<b>c$</b>\n\n</div>`), [['math_inline', 'a<b>c']]);
+		t.deepEqual(math(raw, `<div>$x$ ${text} $y$\n\n$a<b> -c$</b>\n\n</div>`), [
+			['math_inline', 'x'], ['math_inline', 'y'], ['math_inline', 'a<b> -c']
+		]);
+	}
 	t.end();
 });
 

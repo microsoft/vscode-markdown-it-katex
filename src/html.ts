@@ -11,6 +11,11 @@ type MatchMath = (src: string, pos: number) => {
     end: number;
 } | undefined;
 
+type HtmlMath = {
+    formulaEnd(start: number, index: number): number;
+    text(start: number, end: number): void;
+};
+
 const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
@@ -301,7 +306,7 @@ class HtmlContext {
         return pos;
     }
 
-    scan(src: string, text?: (start: number, end: number) => void, inline?: StateInline, pos = 0) {
+    scan(src: string, math?: HtmlMath, inline?: StateInline, pos = 0) {
         const pattern = inline ? inlineLookahead : this.onTag ? rawLookahead : markup;
         let pairs: TagPairs | undefined;
         while (pos < src.length) {
@@ -328,6 +333,7 @@ class HtmlContext {
                 }
                 pattern.lastIndex = pos;
                 let match;
+                let mathEnd = pos;
                 // An assignment may be prose ("a<b and n=1"). Use the same
                 // quote-aware scanner before committing to a text boundary.
                 while ((match = pattern.exec(src))) {
@@ -337,9 +343,12 @@ class HtmlContext {
                         pattern.lastIndex = inline.pos;
                         continue;
                     }
-                    if (text && !top && isCompactComparison(src, match.index)) {
-                        pairs ??= new TagPairs();
-                        if (!pairs.has(src, match.index, this)) {
+                    if (math && !top && isCompactComparison(src, match.index)) {
+                        // In prose, "Some<b> bold" opens a real tag even if it closes in a later block.
+                        if (mathEnd <= match.index) {
+                            mathEnd = math.formulaEnd(mathEnd, match.index);
+                        }
+                        if (mathEnd > match.index && !(pairs ??= new TagPairs()).has(src, match.index, this)) {
                             continue;
                         }
                     }
@@ -355,8 +364,8 @@ class HtmlContext {
                     this.tag = this.quote = '';
                     this.attribute = 'name';
                 }
-                if (!top && text && pos < (match?.index ?? src.length)) {
-                    text(pos, match?.index ?? src.length);
+                if (!top && math && pos < (match?.index ?? src.length)) {
+                    math.text(pos, match?.index ?? src.length);
                 }
                 if (!match) {
                     return;
@@ -480,6 +489,12 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
 
     function appendHtml(token: Token) {
         const src = token.content;
+        candidates.lastIndex = 0;
+        if (!enabled || !candidates.test(src)) {
+            context.scan(src);
+            tokens.push(token);
+            return;
+        }
         let offset = 0;
         const pushHtml = (end: number) => {
             if (offset === 0 || offset < end) {
@@ -490,7 +505,23 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 tokens.push(part);
             }
         };
-        context.scan(src, enabled ? (start, end) => {
+        function formulaEnd(start: number, index: number) {
+            // Only look for openers before the tag, but allow their closers to follow it.
+            const prefix = src.slice(0, index);
+            candidates.lastIndex = start;
+            let candidate;
+            while ((candidate = candidates.exec(prefix))) {
+                const math = matchMath(src, candidate.index);
+                if (math) {
+                    if (math.end > index) {
+                        return math.end;
+                    }
+                    candidates.lastIndex = math.end;
+                }
+            }
+            return index;
+        }
+        function text(start: number, end: number) {
             const run = src.slice(start, end);
             candidates.lastIndex = 0;
             let candidate;
@@ -500,7 +531,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     continue;
                 }
                 candidates.lastIndex = math.end;
-                if (!(math.display ? options.enableMathBlockInHtml : options.enableMathInlineInHtml)) {
+                if (!(math.display ? options?.enableMathBlockInHtml : options?.enableMathInlineInHtml)) {
                     continue;
                 }
                 pushHtml(start + candidate.index);
@@ -512,7 +543,8 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 tokens.push(part);
                 offset = start + math.end;
             }
-        } : undefined);
+        }
+        context.scan(src, { formulaEnd, text });
         pushHtml(src.length);
     }
     advance();
