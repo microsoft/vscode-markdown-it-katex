@@ -5,12 +5,13 @@
 - Added opt-in `enableLatexDelimiters` support for `\(...\)` and `\[...\]`.
 - Fixed `$$` displays swallowing text after a same-line closing delimiter and restarting lists when a display immediately follows an item.
 - Changed displays embedded in paragraphs or HTML to use `span.katex-block` instead of nesting paragraphs.
-- Stopped interpreting common jQuery expressions and shell `$#` variables as inline math.
+- Kept common jQuery calls and shell parameters such as `echo $1 $#` literal while recognizing complete formulas such as `$("x")$` and `$.x$`.
+- Preserved math source in image descriptions and kept math delimiters in SVG, MathML and text-only HTML elements literal.
 - Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags.
 - Distinguished comparisons and angle-bracket expressions such as `$a<b >c$`, `$<x >^2$`, `$a<bc>d$` and `$<a_n>$` from HTML tags, including inside formatted link labels and next to reference images.
 - Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
-- Protected dollar signs in raw HTML attributes, including dotted custom elements and boolean attribute names.
+- Protected dollar signs in HTML attributes, including mixed boolean and assigned attributes, custom elements and inline tags following a literal dollar sign.
 - Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown, including when a closing tag spans two lines. Resumed math after a blockquote or list item closes a `pre` element.
 - Preserved the source map of each raw HTML block containing math so preview markers no longer split paragraphs.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.

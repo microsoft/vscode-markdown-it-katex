@@ -121,6 +121,29 @@ tape('programming dollars stay literal without breaking valid math', t => {
 	t.deepEqual(math(md, '$#first, $#second; $(x+1)$, $.5$, $ x $'), [
 		['math_inline', '(x+1)'], ['math_inline', '.5'], ['math_inline', 'x']
 	]);
+	for (const expr of ['("x")', "('x')", '("a","b")', '("a") + b', '.x', '.x^2', '(x)', '.5']) {
+		const source = `$${expr}$ and $(y)$`;
+		t.deepEqual(math(md, source), [['math_inline', expr], ['math_inline', '(y)']], source);
+	}
+	for (const source of ['$x$.foo', '$x$#section', '$x$("note")']) {
+		t.deepEqual(math(md, source), [['math_inline', 'x']], source);
+	}
+	t.end();
+});
+
+tape('foreign content stays literal across block and inline boundaries', t => {
+	for (const options of [{}, { enableMathBlockInHtml: true, enableMathInlineInHtml: true }]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const source of [
+			'<svg><text>$x$</text><rect/></svg> $z$',
+			'<svg>\n\n$$x$$\n\n</svg>\n\n$z$',
+			'<div><math>\n\n$$\nliteral\n\n</math></div>\n\n$z$',
+			'<svg><title/><text>$x$</text></svg> $z$',
+			'<svg/><math/> $z$',
+		]) {
+			t.deepEqual(math(md, source), [['math_inline', 'z']], source);
+		}
+	}
 	t.end();
 });
 

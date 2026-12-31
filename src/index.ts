@@ -41,8 +41,19 @@ function findClosing(src: string, start: number, open: string, close: string): n
     return -1;
 }
 
-// Avoid pairing jQuery calls and shell variables without excluding $(x)$ or $.5$.
-const programmingDollar = /\$(?:\.[a-zA-Z_]|\(\s*["'#]|#)/y;
+// A selector or shell parameter can also be mistaken for the closing dollar
+// in "var $node = $(this)" or "echo $1 $#". Keep punctuation after $x$ valid.
+const programmingCloser = /\$(?:\.[a-zA-Z_]|\(\s*(?:["'#]|\w+\s*\))|[#?@])/y;
+
+function programmingDollars(src: string, content: string, close: number): boolean {
+    // A prefix alone is ambiguous: $.x^2$ and $("x") + y$ are valid TeX.
+    const call = /^(?:\.[a-zA-Z_]|\(\s*["'#]|\(\s*\w+\s*\)\.)/.test(content);
+    if (content.startsWith('#') || (call && /\s$/.test(content))) {
+        return true;
+    }
+    programmingCloser.lastIndex = close;
+    return (call || /[\s;,(="'/]$/.test(content)) && programmingCloser.test(src);
+}
 
 function matchMath(src: string, pos: number) {
     const dollar = src[pos] === '$';
@@ -56,11 +67,8 @@ function matchMath(src: string, pos: number) {
         if (src[pos - 1] === '$' || (display && src[pos + 2] === '$')) {
             return;
         }
-        if (!display) {
-            programmingDollar.lastIndex = pos;
-            if ((pos > 0 && /\w/.test(src[pos - 1])) || programmingDollar.test(src)) {
-                return;
-            }
+        if (!display && pos > 0 && /\w/.test(src[pos - 1])) {
+            return;
         }
     }
     const start = pos + markup.length;
@@ -73,7 +81,7 @@ function matchMath(src: string, pos: number) {
         return;
     }
     const content = src.slice(start, match);
-    if (!dollar && !content.trim()) {
+    if ((!dollar && !content.trim()) || (dollar && !display && programmingDollars(src, content, match))) {
         return;
     }
     return { markup, content, end, display };
@@ -489,6 +497,28 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
     md.renderer.rules.math_inline_block = (tokens, idx) => katexBlockRenderer(tokens[idx].content, 'span');
     md.renderer.rules.math_inline_bare_block = blockRenderer;
     md.renderer.rules.math_block = blockRenderer;
+
+    // Markdown-it skips unknown tokens when turning image descriptions into
+    // plain text. Preserve the source, not the typeset HTML, including in nested images.
+    const renderInlineAsText = md.renderer.renderInlineAsText;
+    md.renderer.renderInlineAsText = function (tokens, options, env) {
+        let text = '';
+        let start = 0;
+        for (let i = 0; i < tokens.length; i++) {
+            const { type, markup, content } = tokens[i];
+            if (type === 'math_inline' || type === 'math_inline_block' || type === 'math_inline_bare_block') {
+                text += renderInlineAsText.call(this, tokens.slice(start, i), options, env);
+                // Markdown-it omits escaped punctuation in image descriptions.
+                if (type === 'math_inline_bare_block') {
+                    text += '\n' + content;
+                } else {
+                    text += markup.startsWith('$') ? markup + content + markup : content;
+                }
+                start = i + 1;
+            }
+        }
+        return text + renderInlineAsText.call(this, start ? tokens.slice(start) : tokens, options, env);
+    };
 
     if (enableFencedBlocks) {
         const mathLanguageId = 'math';

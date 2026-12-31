@@ -21,17 +21,25 @@ type FormulaEnd = (start: number, index: number) => number;
 
 const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
-const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
+const rawTextNames = ['script', 'style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes'];
+const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${name}\\s*>`, 'gi')]));
+const protectedNames = `code|pre|svg|math|${rawTextNames.join('|')}`;
+const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
+const protectedName = new RegExp(`^(?:${protectedNames})$`);
+const protectedClose = new RegExp(`</(?:${protectedNames})\\s*>`, 'i');
+const splitProtectedClose = new RegExp(`</(?:${protectedNames})\\s*$`, 'i');
 const htmlEntity = /&[a-z#][a-z0-9]{1,31};/gi;
 
-const tag = /<\/[a-z][\w.-]*(?=\s*>)|<[a-z][a-z0-9.-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/;
-const rawAttributes = /(?:\s+[^\s"'<>/=]+)+\s*\/?>/;
+// Raw HTML also permits names outside Markdown's ASCII tag grammar.
+const rawName = /[a-z][^\s<>/$\\]*<?/;
+const tag = new RegExp(`</${rawName.source}(?=\\s*>)|` + /<[a-z][a-z0-9.-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/.source);
+const rawAttributes = /(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>`=]+))?)+\s*\/?>/;
 // Accept unusual boolean names containing math delimiters, without turning
 // TeX operators in "<a | Y>" or "<y - z>" into boolean attributes.
-const rawMathTag = /<[a-z][\w.-]*(?=\s[^<>]*(?:\$|\\(?:\(|\[)))/;
+const rawMathTag = new RegExp(`<${rawName.source}` + /(?=\s[^<>]*(?:\$|\\(?:\(|\[)))/.source);
 // A quoted value disambiguates unusual names. Otherwise don't scan through
 // TeX commands, delimiters or operators looking for "=".
-const assignedTag = /<[a-z][\w.-]*(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/;
+const assignedTag = new RegExp(`<${rawName.source}` + /(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/.source);
 // Only carry a nested opener across blocks when it starts a line and has
 // attribute syntax or a protected name. Matching all names splits "$$x\n<y + z$$".
 const blockOpener = /(?<=^[ \t]*)<[a-z][\w.-]*(?=\s)/;
@@ -55,8 +63,8 @@ export function closesProtectedHtml(state: StateBlock, line: string, index: numb
     if (!state.md.options.html || (!line.includes('>') && !line.includes('</'))) {
         return false;
     }
-    const closingTag = line.includes('</') && /<\/(?:code|pre|script|style|textarea)\s*>/i.test(line);
-    const split = !closingTag && index + 1 < end && /<\/(?:code|pre|script|style|textarea)\s*$/i.test(line)
+    const closingTag = line.includes('</') && protectedClose.test(line);
+    const split = !closingTag && index + 1 < end && splitProtectedClose.test(line)
         && state.src[state.bMarks[index + 1] + state.tShift[index + 1]] === '>';
     if (!closingTag && !split && !/--!?>|\]\]>|\?>/.test(line)) {
         return false;
@@ -182,8 +190,25 @@ const angle = new RegExp(`<(?!(?:${htmlNames})[ \\t]*>)[a-z][a-z0-9]*[ \\t]*>`, 
 const angleAt = new RegExp(angle, 'iy');
 const inlineMarkup = /<(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/;
 const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
+const inlineMarkupAt = new RegExp(inlineMarkup, 'iy');
 const rawBoundary = new RegExp(`(?!${angle.source})(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
+
+function crossesInlineTag(src: string, start: number, math: MathMatch): boolean {
+    if (inlineTag.test(math.content)) {
+        return true;
+    }
+    // A dollar in a quoted attribute can end the candidate before the tag's '>'.
+    if (math.content.includes('=')) {
+        for (let i = math.content.indexOf('<'); i >= 0; i = math.content.indexOf('<', i + 1)) {
+            inlineMarkupAt.lastIndex = start + math.markup.length + i;
+            if (inlineMarkupAt.test(src) && inlineMarkupAt.lastIndex > math.end) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 function angleName(src: string, index: number): string | undefined {
     angleAt.lastIndex = index;
@@ -269,7 +294,7 @@ class TagPairs {
             if (math) {
                 if (math.end > index) {
                     const enabled = !options || (math.display ? options.enableMathBlockInHtml : options.enableMathInlineInHtml);
-                    if (!enabled || (options ? HtmlContext.crossesBoundary(src, index, math.end) : inlineTag.test(math.content))) {
+                    if (!enabled || (options ? HtmlContext.crossesBoundary(src, index, math.end) : crossesInlineTag(src, candidate.index, math))) {
                         this.rejectDisplay(math);
                         return index;
                     }
@@ -370,14 +395,14 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
     const pos = content.search(angle);
     const start = state.pos + markup.length;
     if (pos < 0 || state.src.indexOf('<', start + pos + 1) < 0) {
-        return inlineTag.test(content);
+        return crossesInlineTag(state.src, state.pos, math);
     }
     let pairs = inlinePairs.get(state);
     if (!pairs) {
         pairs = new TagPairs(state.src, matchMath, latex);
         inlinePairs.set(state, pairs);
     }
-    if (inlineTag.test(content)) {
+    if (crossesInlineTag(state.src, state.pos, math)) {
         pairs.rejectDisplay(math);
         return true;
     }
@@ -454,10 +479,14 @@ class HtmlContext {
             } else if (requireEnd && char === '<') {
                 break;
             } else if (char === '>') {
-                if (this.tag === '/' + this.protectedTags.at(-1)) {
+                const top = this.protectedTags.at(-1);
+                if (this.tag === '/' + top) {
                     this.protectedTags.pop();
-                } else if (/^(code|pre|script|style|textarea)$/.test(this.tag)) {
-                    this.protectedTags.push(this.tag);
+                } else if (protectedName.test(this.tag)) {
+                    const foreign = top === 'svg' || top === 'math' || this.tag === 'svg' || this.tag === 'math';
+                    if (!foreign || src[pos - 2] !== '/' || this.attribute === 'unquoted') {
+                        this.protectedTags.push(this.tag);
+                    }
                 } else if (!this.protectedTags.length) {
                     this.onTag?.(this.tag);
                     if (this.tag[0] === '/') {
@@ -508,16 +537,12 @@ class HtmlContext {
                 }
             } else {
                 const top = this.protectedTags.at(-1);
-                if (top === 'script' || top === 'style' || top === 'textarea') {
-                    const close = /<\/(script|style|textarea)\s*>/gi;
+                const close = top && rawTextClosers.get(top);
+                if (close) {
                     close.lastIndex = pos;
-                    let end;
-                    do {
-                        end = close.exec(src);
-                        if (!end) {
-                            return;
-                        }
-                    } while (end[1].toLowerCase() !== top);
+                    if (!close.test(src)) {
+                        return;
+                    }
                     this.protectedTags.pop();
                     pos = close.lastIndex;
                     continue;

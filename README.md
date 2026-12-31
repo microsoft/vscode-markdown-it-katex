@@ -41,6 +41,16 @@ with a compiled checkout of `main` as well, run:
 node test/angles.js path/to/main/dist/index.js
 ```
 
+The offline corpus in `npm test` checks that math leaves SVG, MathML, HTML
+attributes, image descriptions and programming examples intact. To also
+generate controls from the CommonMark examples and local checkouts of
+[html5lib-tests](https://github.com/html5lib/html5lib-tests/tree/c5495c539ca8a79c3c5107f5f14010bcff9a35d5)
+and the [jQuery API](https://github.com/jquery/api.jquery.com/tree/8280e688ed72d47409419aef35048cd733e0c8e9), run:
+
+```bash
+node test/corpus.js spec.json path/to/html5lib-tests/tokenizer path/to/api.jquery.com/entries
+```
+
 ## Usage
 
 Install markdown-it
@@ -150,9 +160,10 @@ console.log(chemResult);
 
 ## Syntax
 
-Dollar signs in expressions such as `$.get`, `$("#id")` and the shell variable
-`$#` do not start inline math. Escape a literal dollar sign as `\$` or put code
-in backticks to avoid ambiguity.
+Common programming expressions such as `$(this).hide(); $("#id").show()`,
+`$.get, $.ajax` and `echo $1 $#` stay literal. Complete formulas such as
+`$("x")$` and `$.x$` still render. Escape a literal dollar sign as `\$` or put
+code in backticks to avoid ambiguity.
 
 A display formula on the line immediately after list item text stays in that item.
 Leave a blank line before an unindented `$$` block to put it outside the list.
@@ -177,7 +188,9 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 
 Math delimiters must pair within the same text segment. For example,
 `<div title="$x$">$y$</div>` renders only `y` as math. Formulas stay literal
-in attributes, comments, `code`, `pre`, `script`, `style` and `textarea`.
+in attributes, comments, SVG and MathML subtrees, `code`, `pre` and text-only
+elements such as `script`, `style`, `title` and `textarea`. Image descriptions
+retain formula text instead of inserting typeset HTML in the `alt` attribute.
 Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
