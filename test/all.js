@@ -231,6 +231,7 @@ tape('inequalities in raw HTML preserve the formula and following math', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	const text = '$x<y + z$ and $w$';
 	t.equal(md.render(`<p>${text}</p>`), `<p>${md.renderInline(text)}</p>`);
+	t.deepEqual(math(md, '<div>$$x\n<code + z$$\n$w$</div>'), [['math_inline_block', 'x\n<code + z'], ['math_inline', 'w']]);
 	t.deepEqual(math(md, '<div>$x<y + z$ if $n=1$ and $y>z$</div>'), [['math_inline', 'x<y + z'], ['math_inline', 'n=1'], ['math_inline', 'y>z']]);
 	for (const [open, close, type] of [
 		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
@@ -285,8 +286,10 @@ tape('raw attributes before assignments stay outside math', t => {
 tape('nested protected tags can split across blank lines', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);
-		const source = '<div>\n<code\n\nclass="sample">$x$</code></div>';
-		t.deepEqual(math(md, source), []);
+		for (const attrs of ['', ' @once', ' [disabled]']) {
+			const source = `<div>\n<code${attrs}\n\nclass="sample">$x$</code></div>`;
+			t.deepEqual(math(md, source), [], source);
+		}
 		for (const tag of ['code', 'pre', 'script', 'style', 'textarea']) {
 			const nested = `<div>\n  <${tag}\n\ntitle="> $attr$">$x$</${tag}></div>`;
 			t.deepEqual(math(md, `${nested}\n\n$z$`), [['math_inline', 'z']], tag);

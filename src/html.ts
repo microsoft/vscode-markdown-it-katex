@@ -24,7 +24,7 @@ const assignedTag = /<[a-z][\w-]*(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/;
 // Only carry a nested opener across blocks when it starts a line and has
 // attribute syntax or a protected name. Matching all names splits "$$x\n<y + z$$".
 const blockOpener = /(?<=^[ \t]*)<[a-z][\w-]*(?=\s)/;
-const splitAttributes = /(?:[ \t]+[\w.:-]+)*[ \t]*\n/;
+const splitAttributes = /(?:[ \t]+[\w.:@\[\]-]+)*[ \t]*\n/;
 const markup = new RegExp([
     /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
     `${protectedTag.source}(?=${rawAttributes.source})`,
