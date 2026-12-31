@@ -266,6 +266,9 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         }
 
         const line = state.src.slice(pos, max);
+        if (closesProtectedHtml(state, line)) {
+            return false;
+        }
         for (const match of line.matchAll(/(\\begin|\\end)\s*\{([^{}]+)\}/g)) {
             if (match[1] === '\\begin') {
                 beginEndStack.push(match[2].trim());

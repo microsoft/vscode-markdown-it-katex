@@ -183,6 +183,20 @@ tape('bare equations in code leave the closing tag and following math intact', t
 	t.end();
 });
 
+tape('bare equations cannot consume Markdown past protected HTML', t => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
+		const source = '<code>\n\n\\begin{equation}\n</code>\n\n# After\n\n- item';
+		t.equal(md.render(source + '\n\n$y$'), plain.render(source) + md.render('$y$'));
+		const split = '<div><pre>\n\n\\begin{equation}</pre></div>\n\n# After\n\n\\end{equation}';
+		t.equal(md.render(split), plain.render(split));
+		const equation = '\\begin{equation}\n\\text{</code>}\n\\end{equation}';
+		t.deepEqual(math(md, `<code>example</code>\n\n${equation}`), [['math_block', equation]]);
+	}
+	t.end();
+});
+
 tape('unmatched displays in protected HTML do not consume later Markdown blocks', t => {
 	const plain = mdIt({ html: true });
 	for (const options of [{}, htmlOptions]) {
