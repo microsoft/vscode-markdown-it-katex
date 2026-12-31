@@ -14,12 +14,15 @@ const hasHtml = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
 
-// Require tag syntax, not just whitespace as in "$x<y + z$". For protected
-// elements also accept raw boolean names like "1" up to a tag end or assignment.
-// Allowing them on every tag would mistake "<a | Y>" in TeX for markup.
-const tag = /<\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*(?:\s+[^\s<>/=]+\s*=|\s*(?:\/?>|$)))/;
+// Within text, require a tag end or attribute assignment: a block can end
+// with "x<y". Markdown-it's own block opener can split before the first "=".
+const tag = /<\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*(?:\s+[^\s<>/=]+\s*=|\s*\/?>))/;
+const blockOpener = /(?<=^[ \t]*)<[a-z][\w-]*(?=\s)/;
+// Allow raw boolean names like "1" only on protected elements, so that
+// "<a | Y>" in TeX is not mistaken for markup.
 const rawAttributes = /(?:\s+[^\s"'<>/=]+)+\s*(?:\/?>|=)/;
-const markup = new RegExp(`<!--|<!\\[CDATA\\[|<[!?]|${tag.source}|${protectedTag.source}(?=${rawAttributes.source})`, 'gi');
+const markup = new RegExp(
+    `<!--|<!\\[CDATA\\[|<[!?]|${tag.source}|${blockOpener.source}|${protectedTag.source}(?=${rawAttributes.source})`, 'gi');
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance: () => void }>();

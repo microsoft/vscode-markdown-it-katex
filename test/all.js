@@ -255,6 +255,19 @@ tape('HTML boundaries still separate math and protect literal text around inequa
 	t.end();
 });
 
+tape('comparisons at the end of an HTML block leave the next paragraph intact', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const paragraph = '**Bold** and $z$';
+	for (const comparison of ['x<y', 'x<y in this case']) {
+		const block = `<details>\nShow if ${comparison}`;
+		t.equal(md.render(`${block}\n\n${paragraph}`), `${block}\n${md.render(paragraph)}`);
+	}
+	const split = `<div hidden\n\ntitle="a > $x$"> ${paragraph}</div>`;
+	t.deepEqual(math(md, split), [['math_inline', 'z']]);
+	t.match(md.render(split), /<strong>Bold<\/strong>/);
+	t.end();
+});
+
 tape('raw boolean attributes keep math inside protected elements literal', t => {
 	const md = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
 	const source = '<div><code 1>$x$</code> $y$</div>';
