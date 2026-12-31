@@ -193,7 +193,21 @@ tape('compact comparisons only yield to matching HTML tags', t => {
 	for (const tail of ['`</b>`', '\\</b>']) {
 		t.deepEqual(math(md, `$a<b>c$ ${tail}`), [['math_inline', 'a<b>c']]);
 	}
-	t.deepEqual(math(md, '<div><b>\n\n$a<b>c$<i>note</i></b>\n\n</div>'), [['math_inline', 'a<b>c']]);
+	t.end();
+});
+
+tape('compact comparisons respect enclosing tags across blank lines', t => {
+	for (const options of [{}, { enableMathInlineInHtml: true }, { enableMathBlockInHtml: true }, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<div><b>\n\n$a<b>c$<i>note</i></b>\n\n</div>';
+		t.deepEqual(math(md, source), [['math_inline', 'a<b>c']]);
+		t.deepEqual(math(md, `${source}\n\n<!-- note -->`), [['math_inline', 'a<b>c']]);
+		t.deepEqual(math(md, 'Before <b>\n\n$a<b>c$<i>note</i></b> after'), [['math_inline', 'a<b>c']]);
+		t.deepEqual(math(md, 'Before <B class="bold">\n\n$$a<b>c$$</B> after'), [['math_inline_block', 'a<b>c']]);
+		t.deepEqual(math(md, 'Before <b>done</b>\n\n$a<b>c$<i>note</i></b> after'), []);
+	}
+	const md = mdIt({ html: true }).use(mdk, { enableLatexDelimiters: true });
+	t.deepEqual(math(md, 'Before <i>\n\n\\(x<y>z\\) and \\(a<i>c\\)</i> after'), [['math_inline', 'x<y>z'], ['math_inline', 'a<i>c']]);
 	t.end();
 });
 

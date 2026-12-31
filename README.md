@@ -162,7 +162,9 @@ Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
 A comparison such as `$a<b>c$` is math unless the `<b>` opens a matching HTML
-element, as in `$a<b>c$<i>note</i></b>`.
+element, as in `$a<b>c$<i>note</i></b>`. If an enclosing `<b>` already
+owns the `</b>`, the comparison renders as math even when the opening tag
+is in an earlier paragraph.
 Only enable raw HTML for trusted input.
 
 ## Math Syntax Support

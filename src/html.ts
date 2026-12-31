@@ -162,10 +162,7 @@ class TagPairs {
     private absent = '';
     private paired?: Set<number>;
 
-    has(src: string, index: number, context: HtmlContext | StateInline): boolean {
-        if (this.paired) {
-            return this.paired.has(index);
-        }
+    hasCloser(src: string, index: number): boolean {
         // Check each letter at most once. Most inequalities have no possible closer.
         const name = src[index + 1].toLowerCase();
         if (this.absent.includes(name)) {
@@ -173,6 +170,16 @@ class TagPairs {
         }
         if (!src.includes('</' + name) && !src.includes('</' + name.toUpperCase())) {
             this.absent += name;
+            return false;
+        }
+        return true;
+    }
+
+    has(src: string, index: number, context: HtmlContext | StateInline): boolean {
+        if (this.paired) {
+            return this.paired.has(index);
+        }
+        if (!this.hasCloser(src, index)) {
             return false;
         }
 
@@ -376,19 +383,48 @@ class HtmlContext {
     }
 }
 
+function hasAmbiguousComparison(src: string): boolean {
+    const end = src.lastIndexOf('</');
+    if (end <= 0) {
+        return false;
+    }
+    const pairs = new TagPairs();
+    for (let i = src.indexOf('<'); i >= 0 && i < end; i = src.indexOf('<', i + 1)) {
+        if (isCompactComparison(src, i) && pairs.hasCloser(src, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// An earlier tag can change entity decoding or claim the closing tag of an apparent comparison.
+function needsEarlierTags(state: StateCore): boolean {
+    const entities = state.src.includes('&');
+    if (!entities && !state.src.includes('</')) {
+        return false;
+    }
+    let seenTag = false;
+    for (const { type, content } of state.tokens) {
+        if (!seenTag) {
+            seenTag = type === 'html_block' || (type === 'inline' && content.includes('<'));
+        } else if (type === 'math_block' || (type === 'inline' && /[$\\]/.test(content))) {
+            if ((entities && content.search(htmlEntity) !== -1)
+                || (type === 'inline' && hasAmbiguousComparison(content))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions | undefined, matchMath: MatchMath) {
     if (!state.md.options.html || !state.src.includes('<')) {
         return;
     }
     const enabled = options?.enableMathInlineInHtml || options?.enableMathBlockInHtml;
-    const scanBlocks = enabled || state.src.includes('<!--');
-    if ((!scanBlocks || !state.tokens.some(t => t.type === 'html_block')) && !protectedTag.test(state.src)) {
-        // Markdown math can depend on tags in an earlier block even when raw HTML math is off.
-        const hasMathEntity = state.src.includes('&') && state.tokens.some(t =>
-            (t.type === 'math_block' || (t.type === 'inline' && /[$\\]/.test(t.content))) && t.content.search(htmlEntity) !== -1);
-        if (!hasMathEntity) {
-            return;
-        }
+    const scanBlocks = (enabled || state.src.includes('<!--')) && state.tokens.some(t => t.type === 'html_block');
+    if (!scanBlocks && !protectedTag.test(state.src) && !needsEarlierTags(state)) {
+        return;
     }
     const context = new HtmlContext();
     const candidates = options?.enableLatexDelimiters ? /\$|\\(?:\(|\[)/g : /\$/g;
