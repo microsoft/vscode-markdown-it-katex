@@ -19,22 +19,24 @@ const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
 const htmlEntity = /&[a-z#][a-z0-9]{1,31};/gi;
 
-// Without an assignment, keep boolean names conservative so "<a | Y>" in
-// TeX isn't markup. Protected tags also accept raw names such as "<code 1>".
-const tag = /<\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/;
+const tag = /<\/[a-z][\w.-]*(?=\s*>)|<[a-z][a-z0-9.-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/;
 const rawAttributes = /(?:\s+[^\s"'<>/=]+)+\s*\/?>/;
+// Accept unusual boolean names containing math delimiters, without turning
+// TeX operators in "<a | Y>" or "<y - z>" into boolean attributes.
+const rawMathTag = /<[a-z][\w.-]*(?=\s[^<>]*(?:\$|\\(?:\(|\[)))/;
 // A quoted value disambiguates unusual names. Otherwise don't scan through
 // TeX commands, delimiters or operators looking for "=".
-const assignedTag = /<[a-z][\w-]*(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/;
+const assignedTag = /<[a-z][\w.-]*(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/;
 // Only carry a nested opener across blocks when it starts a line and has
 // attribute syntax or a protected name. Matching all names splits "$$x\n<y + z$$".
-const blockOpener = /(?<=^[ \t]*)<[a-z][\w-]*(?=\s)/;
+const blockOpener = /(?<=^[ \t]*)<[a-z][\w.-]*(?=\s)/;
 const splitAttributes = /(?:[ \t]+[\w.:@\[\]-]+)*[ \t]*\n/;
 const markup = new RegExp([
     /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
     `${protectedTag.source}(?=${rawAttributes.source})`,
     `(?<=\\n[ \\t]*)(?:${protectedTag.source}(?=${splitAttributes.source})|${assignedTag.source})`,
     `(${assignedTag.source})`,
+    `(${rawMathTag.source})(?=${rawAttributes.source})`,
 ].join('|'), 'gi');
 const rawLookahead = new RegExp(markup);
 const inlineLookahead = new RegExp(/\\[\\`<]|`/.source + '|' + markup.source, 'gi');
@@ -43,12 +45,14 @@ const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance?: () => void }>();
 
-export function closesProtectedHtml(state: StateBlock, line: string): boolean {
-    if (!state.md.options.html || !line.includes('>')) {
+export function closesProtectedHtml(state: StateBlock, line: string, index: number, end: number): boolean | 'split' {
+    if (!state.md.options.html || (!line.includes('>') && !line.includes('</'))) {
         return false;
     }
     const closingTag = line.includes('</') && /<\/(?:code|pre|script|style|textarea)\s*>/i.test(line);
-    if (!closingTag && !/--!?>|\]\]>|\?>/.test(line)) {
+    const split = !closingTag && index + 1 < end && /<\/(?:code|pre|script|style|textarea)\s*$/i.test(line)
+        && state.src[state.bMarks[index + 1] + state.tShift[index + 1]] === '>';
+    if (!closingTag && !split && !/--!?>|\]\]>|\?>/.test(line)) {
         return false;
     }
     // Check earlier blocks only at a potential boundary. A closing tag written
@@ -60,6 +64,7 @@ export function closesProtectedHtml(state: StateBlock, line: string): boolean {
     }
     while (context.next < state.tokens.length) {
         const token = state.tokens[context.next++];
+        context.html.trackContainer(token);
         if (token.type === 'html_block') {
             context.html.scan(token.content);
         } else if (token.type === 'inline') {
@@ -85,7 +90,10 @@ export function closesProtectedHtml(state: StateBlock, line: string): boolean {
             }
         }
     }
-    return context.html.until ? context.html.until.test(line) : closingTag && context.html.protected;
+    if (context.html.until) {
+        return context.html.until.test(line);
+    }
+    return context.html.protected && (split ? 'split' : closingTag);
 }
 
 export function hasHtml(state: StateBlock): boolean {
@@ -154,7 +162,7 @@ export function finishInline(tokens: Token[]): boolean {
 
 // A bare single letter can be a comparison (a<b>c) or TeX such as <x>^2.
 const angle = /<[a-z]>/i;
-const inlineTag = /<(?![a-z]>)(?:[!?]|\/[a-z][\w-]*\s*>|[a-z][\w-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/i;
+const inlineTag = /<(?![a-z]>)(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/i;
 const rawBoundary = new RegExp(`(?!<[a-z]>)(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
@@ -163,6 +171,45 @@ function isAngle(src: string, index: number): boolean {
 }
 
 type AngleFormula = { end: number; tags: string[] };
+
+// Keep source offsets and visible link labels, but hide destinations, titles
+// and images from the tag probe. Silent parsing validates Markdown syntax.
+function maskLinkMetadata(inline: StateInline): string {
+    const { src, md } = inline;
+    if (!src.includes('](') && !src.includes('][')) {
+        return src;
+    }
+    let result = '';
+    let offset = 0;
+    let labelEnd = -1;
+    let linkEnd = -1;
+    while (inline.pos < inline.posMax) {
+        const start = inline.pos;
+        if (start === labelEnd) {
+            inline.pos = linkEnd;
+        } else {
+            md.inline.skipToken(inline);
+            if (inline.pos === start + 1) {
+                continue;
+            }
+            if (src[start] === '[') {
+                const end = md.helpers.parseLinkLabel(inline, start, true);
+                if (end > start && end < inline.pos) {
+                    labelEnd = end;
+                    linkEnd = inline.pos;
+                    inline.pos = start + 1;
+                }
+                continue;
+            }
+            if (!src.startsWith('![', start)) {
+                continue;
+            }
+        }
+        result += src.slice(offset, start) + ' '.repeat(inline.pos - start);
+        offset = inline.pos;
+    }
+    return result + src.slice(offset);
+}
 
 class TagPairs {
     private absent = '';
@@ -202,7 +249,7 @@ class TagPairs {
             if (math) {
                 if (math.end > index) {
                     const enabled = !options || (math.display ? options.enableMathBlockInHtml : options.enableMathInlineInHtml);
-                    if (!enabled || (options ? HtmlContext.crossesBoundary(src, index + 3, math.end) : inlineTag.test(math.content))) {
+                    if (!enabled || (options ? HtmlContext.crossesBoundary(src, index, math.end) : inlineTag.test(math.content))) {
                         this.rejectDisplay(math);
                         return index;
                     }
@@ -263,7 +310,12 @@ class TagPairs {
             }
         }, outer?.openTags.slice());
         const inline = context instanceof HtmlContext ? undefined : new context.md.inline.State(src, context.md, context.env, []);
-        probe.scan(src, {
+        this.paired = paired;
+        if (inline) {
+            // Silent link-label parsing can itself encounter math in this run.
+            inlinePairs.set(inline, this);
+        }
+        probe.scan(inline ? maskLinkMetadata(inline) : src, {
             angle: (start, pos) => {
                 const formula: AngleFormula = { end: pos === index ? end : this.formulaEnd(start, pos), tags: [] };
                 for (let i = pos; i >= 0 && i < formula.end; i = src.indexOf('<', i + 1)) {
@@ -278,7 +330,6 @@ class TagPairs {
                 return formula.end;
             }
         }, inline, index);
-        this.paired = paired;
         return paired.has(end);
     }
 }
@@ -312,12 +363,32 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
     private readonly protectedTags: string[] = [];
+    private containers?: number[];
     until?: RegExp;
     private tag = '';
     private quote = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
     constructor(private readonly onTag?: (tag: string) => void, readonly openTags: string[] = []) {}
+
+    trackContainer(token: Token) {
+        if (token.type === 'blockquote_open' || token.type === 'list_item_open') {
+            (this.containers ??= []).push(this.protectedTags.length);
+        } else if (token.type === 'blockquote_close' || token.type === 'list_item_close') {
+            const depth = this.containers?.pop();
+            // A container end closes local pre elements, but raw text consumes
+            // the end tag literally and browsers can reopen inline code.
+            if (depth !== undefined && !this.until && !this.tag) {
+                for (let i = this.protectedTags.length - 1; i >= depth; i--) {
+                    if (this.protectedTags[i] === 'pre') {
+                        this.protectedTags.splice(i, 1);
+                    } else if (this.protectedTags[i] !== 'code') {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     // Check the entire candidate before skipping any tags, including when
     // looking ahead on behalf of an earlier formula in the same text run.
@@ -438,8 +509,12 @@ class HtmlContext {
                         pattern.lastIndex = inline.pos;
                         continue;
                     }
-                    if (math && !top && isAngle(src, match.index)) {
-                        // In prose, "Some<b> bold" opens a real tag even if it closes in a later block.
+                    if (inline && match[2]) {
+                        continue;
+                    }
+                    // An apparent raw attribute can span several formulas, e.g.
+                    // "$x<y + z$ and $u$ if $y>z$". Check the first formula alone.
+                    if (math && !top && (match[2] || isAngle(src, match.index))) {
                         mathEnd = math.angle(mathEnd, match.index);
                         if (mathEnd > match.index) {
                             pattern.lastIndex = mathEnd;
@@ -530,6 +605,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
     function advance() {
         while (next < state.tokens.length) {
             const token = state.tokens[next++];
+            context.trackContainer(token);
             if (token.type === 'html_block') {
                 appendHtml(token);
                 continue;

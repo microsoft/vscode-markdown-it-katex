@@ -200,6 +200,30 @@ tape('compact comparisons only yield to matching HTML tags', t => {
 	t.end();
 });
 
+tape('HTML tag pairing skips link metadata but sees markup in labels', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const link of ['[link](</b>)', '[link](url "</b>")', '![alt](</b>)', '[`x]`](url "</b>")', '[![alt](</b>)](url)']) {
+		t.deepEqual(math(md, `$a<b>c$ ${link}`), [['math_inline', 'a<b>c']], link);
+	}
+	t.deepEqual(math(md, '[$a<b>c$](</b>)'), [['math_inline', 'a<b>c']]);
+	t.deepEqual(math(md, '$a<b>c$ [<i>note</i></b>](url)'), []);
+	t.deepEqual(math(md, '$a<b>c$ [link](</b>'), []);
+	t.deepEqual(math(md, '<div>$a<b>c$ [link](</b>)</div>'), []);
+	t.end();
+});
+
+tape('subscripted angles are TeX, not HTML', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
+		t.deepEqual(math(md, wrap('$<a_n>$, $<E_k>$ and $<x_1>$')), [
+			['math_inline', '<a_n>'], ['math_inline', '<E_k>'], ['math_inline', '<x_1>']
+		]);
+		t.deepEqual(math(md, wrap('Before $$x<y_1>z$$ after')), [['math_inline_block', 'x<y_1>z']]);
+		t.deepEqual(math(md, wrap('$x<custom-tag data_count="1">y$')), []);
+	}
+	t.end();
+});
+
 tape('single-letter angles in formulas yield to genuine HTML pairs', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	for (const wrap of [text => text, text => `<div>${text}</div>`]) {
@@ -358,6 +382,35 @@ tape('unmatched displays in protected HTML do not consume later Markdown blocks'
 	t.end();
 });
 
+tape('protected closing tags can put the final angle on the next line', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
+		for (const [tag, opener] of [['code', '$$'], ['pre', '\\begin{equation}'], ['textarea', '$$']]) {
+			const source = `<div><${tag}>\n\n${opener}\nliteral\n\n</${tag}\n></div>\n\n# heading\n\n$y$`;
+			const html = md.render(source);
+			t.ok(html.includes(`</${tag}\n></div>`), tag);
+			t.match(html, /<h1>heading<\/h1>\s*<p><span class="katex">/);
+		}
+	}
+	t.end();
+});
+
+tape('Markdown container ends close local pre elements, not outer or raw text protection', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const text of ['> <pre>literal\n\n$x$', '- <pre>literal\n- $x$', '> > <pre>literal\n>\n> $x$']) {
+			t.deepEqual(math(md, text), [['math_inline', 'x']], text);
+		}
+		t.deepEqual(math(md, '> <pre>literal\n\n$$x$$'), [['math_block', 'x']]);
+		t.deepEqual(math(md, '> <pre><code>literal\n\nbody</code> and $x$'), [['math_inline', 'x']]);
+		t.deepEqual(math(md, '<div><pre>\n\n> literal\n\n$x$\n\n</pre></div>\n\n$y$'), [['math_inline', 'y']]);
+		for (const tag of ['code', 'textarea']) {
+			t.deepEqual(math(md, `> <${tag}>literal\n\n$x$\n\n</${tag}>\n\n$y$`), [['math_inline', 'y']]);
+		}
+	}
+	t.end();
+});
+
 tape('protected HTML runs stateful inline plugins once per reference in document order', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);
@@ -444,6 +497,20 @@ tape('raw attributes before assignments stay outside math', t => {
 		const start = `<div><span ${attrs}>`;
 		t.equal(md.render(`${start}$y$</span></div>`), `${start}${md.renderInline('$y$')}</span></div>`);
 	}
+	t.end();
+});
+
+tape('raw dotted element names and boolean attributes keep math out of opening tags', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const [name, attrs] of [['x.foo-bar', 'title="$attr$"'], ['span', 'data-$x$'], ['a', 'hidden data-$$x$$'], ['x.foo-bar', '@bind-$x$'], ['span', 'data-\\(x\\)']]) {
+		const start = `<div><${name} ${attrs}>`;
+		const end = `</${name}></div>`;
+		t.equal(md.render(`${start}$y$${end}`), `${start}${md.renderInline('$y$')}${end}`);
+	}
+	t.equal(md.render('<div><span data-$x$>literal</span> $y$</div>'), `<div><span data-$x$>literal</span> ${md.renderInline('$y$')}</div>`);
+	t.deepEqual(math(md, '<div><span data-$x>literal$</span> $y$</div>'), [['math_inline', 'y']]);
+	t.deepEqual(math(md, '<div>$x<y - z>w$ and $x<y + z$ then $y>z$</div>'), [['math_inline', 'x<y - z>w'], ['math_inline', 'x<y + z'], ['math_inline', 'y>z']]);
+	t.deepEqual(math(md, '<div>$x<y + z$ and $u$ if $y>z$</div>'), [['math_inline', 'x<y + z'], ['math_inline', 'u'], ['math_inline', 'y>z']]);
 	t.end();
 });
 

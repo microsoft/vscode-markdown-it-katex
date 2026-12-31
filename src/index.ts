@@ -105,7 +105,7 @@ function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolea
     return true;
 }
 
-type Display = { markup: string; next: number; content: string };
+type Display = { markup: string; next: number; content: string } | { literal: true; next: number };
 
 function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, mode: 'list'): Display | undefined;
 function readDisplay(state: StateBlock, start: number, end: number, latex: boolean, mode: 'block' | 'probe'): Display | true | undefined;
@@ -139,8 +139,9 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
         return mode === 'probe' || { markup, next: start + 1, content: content ? content + '\n' : '' };
     }
     // Do not let a literal opener inside HTML consume blocks beyond its closing tag.
-    if (closesProtectedHtml(state, first)) {
-        return;
+    const boundary = closesProtectedHtml(state, first, start, end);
+    if (boundary) {
+        return boundary === 'split' ? { literal: true, next: start + 2 } : undefined;
     }
     const indent = mode === 'list' ? state.listIndent : state.blkIndent;
     let next = start + 1;
@@ -162,8 +163,9 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
             last = line.slice(0, index);
             break;
         }
-        if (closesProtectedHtml(state, line)) {
-            return;
+        const boundary = closesProtectedHtml(state, line, next, end);
+        if (boundary) {
+            return boundary === 'split' ? { literal: true, next: next + 2 } : undefined;
         }
     }
     // A list or blockquote can end immediately before an outdented closer.
@@ -187,6 +189,16 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
 }
 
 function pushDisplay(state: StateBlock, start: number, display: Display) {
+    // Keep both halves of </code\n> together for the inline HTML rule.
+    // Otherwise Markdown-it treats the second line as a new blockquote.
+    if ('literal' in display) {
+        const token = state.push('inline', '', 0);
+        token.map = [start, display.next];
+        token.content = state.getLines(start, display.next, state.blkIndent, true);
+        token.children = [];
+        state.line = display.next;
+        return;
+    }
     const token = state.push('math_block', 'math', 0);
     token.block = true;
     token.content = display.content;
@@ -273,7 +285,12 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         }
 
         const line = state.src.slice(pos, max);
-        if (closesProtectedHtml(state, line)) {
+        const boundary = closesProtectedHtml(state, line, next, end);
+        if (boundary === 'split') {
+            pushDisplay(state, start, { literal: true, next: next + 2 });
+            return true;
+        }
+        if (boundary) {
             return false;
         }
         for (const match of line.matchAll(/(\\begin|\\end)\s*\{([^{}]+)\}/g)) {

@@ -7,10 +7,11 @@
 - Changed displays embedded in paragraphs or HTML to use `span.katex-block` instead of nesting paragraphs.
 - Stopped interpreting common jQuery expressions and shell `$#` variables as inline math.
 - Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags.
-- Distinguished comparisons and angle-bracket expressions such as `$a <b> c$` and `$<x>^2$` from HTML tags, including formatting opened inside a rejected or disabled formula.
+- Distinguished comparisons and angle-bracket expressions such as `$a <b> c$` and `$<a_n>$` from HTML tags, accounting for Markdown link metadata and formatting opened inside rejected or disabled formulas.
 - Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
-- Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown.
+- Protected dollar signs in raw HTML attributes, including dotted custom elements and boolean attribute names.
+- Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown, including when a closing tag spans two lines. Resumed math after a blockquote or list item closes a `pre` element.
 - Preserved the source map of each raw HTML block containing math so preview markers no longer split paragraphs.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.
 
