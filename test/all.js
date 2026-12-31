@@ -211,6 +211,21 @@ tape('HTML math decodes character references once without unescaping TeX', t => 
 	t.end();
 });
 
+tape('Markdown math decodes entities across blank lines independently of raw HTML math options', t => {
+	for (const options of [{}, { enableMathInlineInHtml: true }, { enableMathBlockInHtml: true }, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const [formula, type] of [['$a &lt; b$', 'math_inline'], ['$$\na &#60; b\n$$', 'math_block']]) {
+			const source = `<div>\n\n${formula}\n\n</div>`;
+			t.deepEqual(math(md, source), [[type, 'a < b']]);
+			t.deepEqual(math(md, `${source}\n\n<!-- note -->`), [[type, 'a < b']]);
+		}
+	}
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	t.deepEqual(math(md, 'Before <span>\n\n\\(a &lt; b\\)\n\n</span> after'), [['math_inline', 'a < b']]);
+	t.deepEqual(math(md, '<div>\n\n$a &lt; b$\n\n</div>\n\n$x &lt; y$'), [['math_inline', 'a < b'], ['math_inline', 'x &lt; y']]);
+	t.end();
+});
+
 tape('comments split by Markdown blocks end before subsequent math and headings', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });

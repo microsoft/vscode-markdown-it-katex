@@ -14,6 +14,7 @@ type MatchMath = (src: string, pos: number) => {
 const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
+const htmlEntity = /&[a-z#][a-z0-9]{1,31};/gi;
 
 // Without an assignment, keep boolean names conservative so "<a | Y>" in
 // TeX isn't markup. Protected tags also accept raw names such as "<code 1>".
@@ -134,7 +135,7 @@ export function decodeHtmlMath(content: string, md: StateCore['md'], tokens?: To
     }
     // With backslashes, unescaping the whole formula would strip TeX escapes such as \{ and \\.
     return content.includes('\\')
-        ? content.replace(/&[a-z#][a-z0-9]{1,31};/gi, md.utils.unescapeAll)
+        ? content.replace(htmlEntity, md.utils.unescapeAll)
         : md.utils.unescapeAll(content);
 }
 
@@ -382,7 +383,12 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
     const enabled = options?.enableMathInlineInHtml || options?.enableMathBlockInHtml;
     const scanBlocks = enabled || state.src.includes('<!--');
     if ((!scanBlocks || !state.tokens.some(t => t.type === 'html_block')) && !protectedTag.test(state.src)) {
-        return;
+        // Markdown math can depend on tags in an earlier block even when raw HTML math is off.
+        const hasMathEntity = state.src.includes('&') && state.tokens.some(t =>
+            (t.type === 'math_block' || (t.type === 'inline' && /[$\\]/.test(t.content))) && t.content.search(htmlEntity) !== -1);
+        if (!hasMathEntity) {
+            return;
+        }
     }
     const context = new HtmlContext();
     const candidates = options?.enableLatexDelimiters ? /\$|\\(?:\(|\[)/g : /\$/g;
