@@ -255,6 +255,18 @@ tape('HTML boundaries still separate math and protect literal text around inequa
 	t.end();
 });
 
+tape('raw boolean attributes keep math inside protected elements literal', t => {
+	const md = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
+	const source = '<div><code 1>$x$</code> $y$</div>';
+	t.equal(md.render(source), `<div><code 1>$x$</code> ${md.renderInline('$y$')}</div>`);
+	for (const tag of ['code', 'pre', 'script', 'style', 'textarea']) {
+		const html = `<div><${tag} hidden @once 1 title="> $attr$">$x$</${tag}> $y$</div>`;
+		t.deepEqual(math(md, html), [['math_inline', 'y']], tag);
+	}
+	t.deepEqual(math(md, '<div>$x<code + z$ and $w$</div>'), [['math_inline', 'x<code + z'], ['math_inline', 'w']]);
+	t.end();
+});
+
 tape('raw HTML math is limited to text and each option is independent', t => {
 	const parser = options => mdIt({ html: true }).use(mdk, options);
 	const md = parser(htmlOptions);

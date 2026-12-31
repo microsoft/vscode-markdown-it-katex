@@ -13,6 +13,14 @@ type MatchMath = (src: string, pos: number) => {
 const hasHtml = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 const protectedTag = /<(?:code|pre|script|style|textarea)\b/i;
+
+// Require tag syntax, not just whitespace as in "$x<y + z$". For protected
+// elements also accept raw boolean names like "1" up to a tag end or assignment.
+// Allowing them on every tag would mistake "<a | Y>" in TeX for markup.
+const tag = /<\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*(?:\s+[^\s<>/=]+\s*=|\s*(?:\/?>|$)))/;
+const rawAttributes = /(?:\s+[^\s"'<>/=]+)+\s*(?:\/?>|=)/;
+const markup = new RegExp(`<!--|<!\\[CDATA\\[|<[!?]|${tag.source}|${protectedTag.source}(?=${rawAttributes.source})`, 'gi');
+
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance: () => void }>();
 
@@ -148,9 +156,6 @@ class HtmlContext {
     }
 
     scan(src: string, text?: (start: number, end: number) => void) {
-        // After a possible tag name, require a tag end or attributes, not just
-        // whitespace as in "$x<y + z$". Leave values and split tags to continueTag.
-        const markup = /<(!--|!\[CDATA\[|[!?]|\/?[a-z][\w-]*(?=(?:\s+[a-z_:][\w.:-]*)*(?:\s+[^\s<>/=]+\s*=|\s*(?:\/?>|$))))/gi;
         let pos = 0;
         while (pos < src.length) {
             if (this.until) {
@@ -187,15 +192,15 @@ class HtmlContext {
                     return;
                 }
                 pos = markup.lastIndex;
-                switch (match[1]) {
-                    case '!--':
+                switch (match[0]) {
+                    case '<!--':
                         // The closing "-->" can overlap the opener in <!--> and <!--->.
                         pos -= 2;
                         this.until = '-->';
                         break;
-                    case '![CDATA[': this.until = ']]>'; break;
-                    case '?': this.until = '?>'; break;
-                    default: this.tag = match[1].toLowerCase();
+                    case '<![CDATA[': this.until = ']]>'; break;
+                    case '<?': this.until = '?>'; break;
+                    default: this.tag = match[0].slice(1).toLowerCase();
                 }
             }
         }
