@@ -209,6 +209,51 @@ tape('HTML tag pairing skips link metadata but sees markup in labels', t => {
 	t.deepEqual(math(md, '$a<b>c$ [<i>note</i></b>](url)'), []);
 	t.deepEqual(math(md, '$a<b>c$ [link](</b>'), []);
 	t.deepEqual(math(md, '<div>$a<b>c$ [link](</b>)</div>'), []);
+	const shortcut = '$a<b>c$ ![</b>]';
+	t.deepEqual(math(md, shortcut), []);
+	t.equal(md.render(`${shortcut}\n\n[</b>]: image.png`), md.render('$a<b>c$ ![</b>](image.png)'));
+	t.deepEqual(math(md, '$a<b>c$ [</b>]\n\n[</b>]: url'), []);
+	t.deepEqual(md.parse('$a<b>c$</b>'), mdIt({ html: true }).parse('$a<b>c$</b>'));
+	t.match(md.render('$$a<b>c</b>[d$$ note](u) and $$e$$'), /<a href="u">d\$\$ note<\/a> and <span class="katex-block">/);
+	for (const hidden of ['[link](url "$$")', '`$$`', '``$$``']) {
+		const src = `$a<xy>b$ ${hidden} $$c<b>d$$</b></xy>`;
+		t.equal(md.render(src), mdIt({ html: true }).render(src), hidden);
+	}
+	t.end();
+});
+
+tape('angle formulas preserve Markdown and HTML around them', t => {
+	const plain = mdIt({ html: true });
+	const mathOnly = mdIt().use(mdk, htmlOptions);
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const [open, close] of [['$', '$'], ['$$', '$$'], ['\\(', '\\)'], ['\\[', '\\]']]) {
+		for (const expr of ['a<b>c', 'a<bc>d', '<xy>', 'a<x1>b', '<AbC>+<x>', 'x<y_1>z', '[0,a<b>c)']) {
+			const formula = open + expr + close;
+			const expected = mathOnly.renderInline(formula);
+			for (const template of [
+				'Before MATH after', '[<b>MATH</b>](url)', '[<b>MATH</b>][ref]\n\n[ref]: url',
+				'> - MATH and `</bc>`', 'MATH ![</xy>]\n\n[</xy>]: image.png',
+				'<div><b>MATH</b></div>', '<div><bc>MATH</bc></div>'
+			]) {
+				const source = template.replace('MATH', () => formula);
+				t.equal(md.render(source), plain.render(template).replace('MATH', () => expected), source);
+			}
+		}
+	}
+	t.end();
+});
+
+tape('multi-character angles yield to real markup', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [s => `Before ${s}`, s => `<div>${s}</div>`]) {
+		for (const tag of ['<br>', '<code>', '<img>', '<span>', '<em>', '<basefont>', '<selectedcontent>', '<custom-tag>', '<xy title="x">']) {
+			t.deepEqual(math(md, wrap(`$a${tag}b$`)), [], tag);
+		}
+		t.deepEqual(math(md, wrap('$a<AbC>b$<i>note</i></aBc>')), []);
+		t.deepEqual(math(md, wrap('$a<bc>d$</bcdef>')), [['math_inline', 'a<bc>d']]);
+		t.deepEqual(math(md, wrap('$a<xy>b$ and $c<xy>d$</xy>')), [['math_inline', 'a<xy>b']]);
+		t.deepEqual(math(md, wrap('$a<xy>b<br>c$ then $d<xy>e$</xy>')), [['math_inline', 'd<xy>e']]);
+	}
 	t.end();
 });
 
@@ -390,6 +435,21 @@ tape('protected closing tags can put the final angle on the next line', t => {
 			const html = md.render(source);
 			t.ok(html.includes(`</${tag}\n></div>`), tag);
 			t.match(html, /<h1>heading<\/h1>\s*<p><span class="katex">/);
+		}
+	}
+	t.end();
+});
+
+tape('silent paragraph probes leave protected displays in source order', t => {
+	const md = mdIt({ html: true }).use(mdk, { ...htmlOptions, enableBareBlocks: true });
+	const ordinary = '<div><code>\n\nordinary\n</code\n></div>\n\n# After';
+	t.equal(md.render(ordinary), mdIt({ html: true }).render(ordinary));
+	for (const opener of ['$$', '\\[', '\\begin{equation}']) {
+		for (const separator of ['\n', '\n\n', '\n\nmore\n\n']) {
+			const src = `<div><code>\n\nprose\n${opener}\nliteral${separator}</code\n></div>\n\n# After\n\n$y$`;
+			const html = md.render(src);
+			t.deepEqual(html.match(/prose|literal|<\/code\n>|<h1>After<\/h1>|class="katex"/g),
+				['prose', 'literal', '</code\n>', '<h1>After</h1>', 'class="katex"'], src);
 		}
 	}
 	t.end();

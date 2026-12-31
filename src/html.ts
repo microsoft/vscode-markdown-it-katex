@@ -40,10 +40,11 @@ const markup = new RegExp([
 ].join('|'), 'gi');
 const rawLookahead = new RegExp(markup);
 const inlineLookahead = new RegExp(/\\[\\`<]|`/.source + '|' + markup.source, 'gi');
-const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
+const voidName = /area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr/;
+const voidTag = new RegExp(`^(?:${voidName.source})$`);
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
-const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; advance?: () => void }>();
+const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; initialTags?: string[]; advance?: () => void }>();
 
 export function closesProtectedHtml(state: StateBlock, line: string, index: number, end: number): boolean | 'split' {
     if (!state.md.options.html || (!line.includes('>') && !line.includes('</'))) {
@@ -160,23 +161,37 @@ export function finishInline(tokens: Token[]): boolean {
     return true;
 }
 
-// A bare single letter can be a comparison (a<b>c) or TeX such as <x>^2.
-const angle = /<[a-z]>/i;
-const inlineTag = /<(?![a-z]>)(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/i;
-const rawBoundary = new RegExp(`(?!<[a-z]>)(?:${markup.source})`, 'gi');
+// Bare identifiers can be operands (a<bc>d). Keep multi-letter HTML names
+// as boundaries even when the element ends in another Markdown block.
+const htmlNames = [
+    voidName.source,
+    'abbr|acronym|address|applet|article|aside|audio|bdi|bdo|big|blink|blockquote|body|button',
+    'canvas|caption|center|cite|code|colgroup|data|datalist|dd|del|details|dfn|dialog|dir|div|dl|dt',
+    'em|fieldset|figcaption|figure|font|footer|form|frameset|h[1-6]|head|header|hgroup|html|iframe|ins|isindex',
+    'kbd|label|legend|li|listing|main|map|mark|marquee|math|menu|menuitem|meter|multicol|nav|nextid|nobr',
+    'noembed|noframes|noscript|object|ol|optgroup|option|output|picture|plaintext|pre|progress|rb|rp|rt|rtc|ruby',
+    'samp|script|search|section|select|selectedcontent|slot|small|spacer|span|strike|strong|style|sub|summary|sup|svg',
+    'table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|tt|ul|var|video|xmp',
+].join('|');
+const angle = new RegExp(`<(?!(?:${htmlNames})>)[a-z][a-z0-9]*>`, 'i');
+const angleAt = new RegExp(angle, 'iy');
+const inlineMarkup = /<(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/;
+const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
+const rawBoundary = new RegExp(`(?!${angle.source})(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
-function isAngle(src: string, index: number): boolean {
-    return src[index + 2] === '>' && /[a-z]/i.test(src[index + 1]);
+function angleName(src: string, index: number): string | undefined {
+    angleAt.lastIndex = index;
+    return angleAt.exec(src)?.[0].slice(1, -1).toLowerCase();
 }
 
 type AngleFormula = { end: number; tags: string[] };
 
-// Keep source offsets and visible link labels, but hide destinations, titles
-// and images from the tag probe. Silent parsing validates Markdown syntax.
-function maskLinkMetadata(inline: StateInline): string {
+// Keep offsets and visible link labels. Neither tags nor math delimiters in
+// code spans, images, destinations or titles participate in pairing.
+function maskInlineSyntax(inline: StateInline): string {
     const { src, md } = inline;
-    if (!src.includes('](') && !src.includes('][')) {
+    if (!src.includes('`') && !src.includes('](') && !src.includes('][') && !(inline.env?.references && src.includes('!['))) {
         return src;
     }
     let result = '';
@@ -201,7 +216,7 @@ function maskLinkMetadata(inline: StateInline): string {
                 }
                 continue;
             }
-            if (!src.startsWith('![', start)) {
+            if (src[start] !== '`' && !src.startsWith('![', start)) {
                 continue;
             }
         }
@@ -212,7 +227,7 @@ function maskLinkMetadata(inline: StateInline): string {
 }
 
 class TagPairs {
-    private absent = '';
+    private closers?: Set<string>;
     private paired?: Set<number>;
     private readonly candidates: RegExp;
     private displayClosers?: Set<number>;
@@ -238,8 +253,8 @@ class TagPairs {
         return this.displayClosers?.has(pos) ?? false;
     }
 
-    formulaEnd(start: number, index: number): number {
-        const { src, candidates, options } = this;
+    formulaEnd(start: number, index: number, src = this.src): number {
+        const { candidates, options } = this;
         // Only look for openers before the angle, but allow their closers to follow it.
         const prefix = src.slice(0, index);
         candidates.lastIndex = start;
@@ -261,17 +276,19 @@ class TagPairs {
         return index;
     }
 
-    private hasCloser(src: string, index: number): boolean {
-        // Check each letter at most once. Most inequalities have no possible closer.
-        const name = src[index + 1].toLowerCase();
-        if (this.absent.includes(name)) {
+    private hasCloser(index: number): boolean {
+        const name = angleName(this.src, index);
+        if (!name) {
             return false;
         }
-        if (!src.includes('</' + name) && !src.includes('</' + name.toUpperCase())) {
-            this.absent += name;
-            return false;
+        // Index once, even for a paragraph with many distinct operands.
+        if (!this.closers) {
+            this.closers = new Set();
+            for (const match of this.src.matchAll(/<\/([a-z][a-z0-9]*)\s*>/gi)) {
+                this.closers.add(match[1].toLowerCase());
+            }
         }
-        return true;
+        return this.closers.has(name);
     }
 
     has(index: number, end: number, context: HtmlContext | StateInline): boolean {
@@ -280,7 +297,7 @@ class TagPairs {
             return this.paired.has(end);
         }
         let pos = index;
-        while (!isAngle(src, pos) || !this.hasCloser(src, pos)) {
+        while (!this.hasCloser(pos)) {
             pos = src.indexOf('<', pos + 1);
             if (pos < 0 || pos >= end) {
                 return false;
@@ -292,10 +309,12 @@ class TagPairs {
         // in $a<b>c$<i>note</i></b> only the ambiguous opening tag can claim it.
         const paired = new Set<number>();
         const candidates = new Map<string, AngleFormula[]>();
-        const outer = context instanceof HtmlContext ? context : scanInline(context.tokens, true)?.html;
+        // A silent link-label probe hasn't emitted the label's opening tags.
+        // Start from the same initial context in both passes, including the label.
+        const outer = context instanceof HtmlContext ? context.openTags.slice() : inlineContexts.get(context.tokens)?.initialTags;
         const probe = new HtmlContext(tag => {
-            if (tag.length === 2 && tag[0] === '/' && probe.openTags.at(-1) !== tag[1]) {
-                const openers = candidates.get(tag[1]);
+            if (tag[0] === '/' && probe.openTags.at(-1) !== tag.slice(1)) {
+                const openers = candidates.get(tag.slice(1));
                 let formula;
                 while ((formula = openers?.pop())) {
                     if (!paired.has(formula.end)) {
@@ -308,19 +327,20 @@ class TagPairs {
                     }
                 }
             }
-        }, outer?.openTags.slice());
+        }, outer);
         const inline = context instanceof HtmlContext ? undefined : new context.md.inline.State(src, context.md, context.env, []);
         this.paired = paired;
         if (inline) {
             // Silent link-label parsing can itself encounter math in this run.
             inlinePairs.set(inline, this);
         }
-        probe.scan(inline ? maskLinkMetadata(inline) : src, {
+        const visible = inline ? maskInlineSyntax(inline) : src;
+        probe.scan(visible, {
             angle: (start, pos) => {
-                const formula: AngleFormula = { end: pos === index ? end : this.formulaEnd(start, pos), tags: [] };
-                for (let i = pos; i >= 0 && i < formula.end; i = src.indexOf('<', i + 1)) {
-                    if (isAngle(src, i)) {
-                        const tag = src[i + 1].toLowerCase();
+                const formula: AngleFormula = { end: pos === index ? end : this.formulaEnd(start, pos, visible), tags: [] };
+                for (let i = pos; i >= 0 && i < formula.end; i = visible.indexOf('<', i + 1)) {
+                    const tag = angleName(visible, i);
+                    if (tag) {
                         formula.tags.push(tag);
                         const positions = candidates.get(tag) ?? [];
                         positions.push(formula);
@@ -329,7 +349,7 @@ class TagPairs {
                 }
                 return formula.end;
             }
-        }, inline, index);
+        }, inline, inline ? 0 : index);
         return paired.has(end);
     }
 }
@@ -344,7 +364,7 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
     }
     const pos = content.search(angle);
     const start = state.pos + markup.length;
-    if (pos < 0 || state.src.indexOf('<', start + pos + 3) < 0) {
+    if (pos < 0 || state.src.indexOf('<', start + pos + 1) < 0) {
         return inlineTag.test(content);
     }
     let pairs = inlinePairs.get(state);
@@ -514,7 +534,7 @@ class HtmlContext {
                     }
                     // An apparent raw attribute can span several formulas, e.g.
                     // "$x<y + z$ and $u$ if $y>z$". Check the first formula alone.
-                    if (math && !top && (match[2] || isAngle(src, match.index))) {
+                    if (math && !top && (match[2] || angleName(src, match.index))) {
                         mathEnd = math.angle(mathEnd, match.index);
                         if (mathEnd > match.index) {
                             pattern.lastIndex = mathEnd;
@@ -641,7 +661,8 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     }
                     token.content = token.content.slice(end);
                 }
-                inlineContexts.set(token.children, { html: context, next: 0, advance });
+                const initialTags = context.openTags.length && hasAmbiguousComparison(token.content) ? context.openTags.slice() : undefined;
+                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance });
                 return;
             }
         }

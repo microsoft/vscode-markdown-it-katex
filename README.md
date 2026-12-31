@@ -21,6 +21,17 @@ The repository configuration enforces these minimum tool versions, a seven-day
 minimum package release age, and explicit approval for dependency lifecycle
 scripts.
 
+To check Markdown compatibility, run the following after compilation with a
+local copy of the [CommonMark examples](https://spec.commonmark.org/0.31.2/spec.json)
+and the [markdown-it fixtures](https://github.com/markdown-it/markdown-it/tree/14.0.0/test/fixtures/markdown-it):
+
+```bash
+node test/compatibility.js spec.json path/to/markdown-it/test/fixtures/markdown-it
+```
+
+This compares the installed markdown-it renderer with the plugin in its default
+configuration and with both raw HTML math options enabled.
+
 ## Usage
 
 Install markdown-it
@@ -161,11 +172,13 @@ in attributes, comments, `code`, `pre`, `script`, `style` and `textarea`.
 Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
-Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Single letters in
-angle brackets also render as math in formulas such as `$a <b> c$`,
-`$a<b>+c$`, `$<x>^2$` and `$a^{<t>}$` unless they open a matching HTML
-element in the same text block, as in `$a<b>c$<i>note</i></b>`. Link
-destinations and titles are not HTML. An enclosing `<b>` takes precedence,
+Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Bare identifiers
+in angle brackets, such as `$a <b> c$`, `$a<bc>d$`, `$<xy>$` and `$a<x1>b$`,
+are math unless they open a matching HTML element in the same text block,
+as in `$a<b>c$<i>note</i></b>`. Multi-letter HTML elements such as `<br>`
+and `<span>` are boundaries. Tag matching sees formatting in link labels,
+but skips destinations, titles and image descriptions, including shortcut
+reference images. An enclosing `<b>` takes precedence,
 even when it starts in an earlier paragraph. For example, in
 `<div>$a<b>c<br>d$ and $e<b>f$</b></div>` the line break splits the first
 formula, and the second renders inside the bold text.

@@ -250,6 +250,14 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
 
     const beginMatch = firstLine.match(/^\s*\\begin\s*\{([^{}]+)\}/);
     if (!beginMatch) {
+        // A bare equation following prose is parsed inline. Its protected closer
+        // can occur in a later paragraph, where '>' would start a blockquote.
+        if (firstLine.startsWith('</') && closesProtectedHtml(state, firstLine, start, end) === 'split') {
+            if (!silent) {
+                pushDisplay(state, start, { literal: true, next: start + 2 });
+            }
+            return true;
+        }
         return false;
     }
 
@@ -393,15 +401,23 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
         md.inline.ruler.before('text', 'math_inline_bare_block', inlineBareBlock);
     }
 
+    const bareBlocks = new WeakMap<StateBlock, boolean>();
     md.block.ruler.after('blockquote', 'math_block', (state, start, end, silent) => {
-        if (enableBareBlocks && blockBareMath(state, start, end, silent)) {
-            return true;
+        if (enableBareBlocks) {
+            let possible = bareBlocks.get(state);
+            if (possible === undefined) {
+                possible = state.src.includes('\\begin');
+                bareBlocks.set(state, possible);
+            }
+            if (possible && blockBareMath(state, start, end, silent)) {
+                return true;
+            }
         }
         const display = readDisplay(state, start, end, latex, silent ? 'probe' : 'block');
         if (!display) {
             return false;
         }
-        if (display !== true) {
+        if (!silent && display !== true) {
             pushDisplay(state, start, display);
         }
         return true;
