@@ -87,7 +87,7 @@ for (const prefix of ['', ' ', 'text', 'text ', '\n', '\n  ']) {
 		for (const tag of ['code', 'pre', 'span', 'x-widget']) {
 			const body = tag === 'code' || tag === 'pre' ? '$y$' : 'text';
 			for (const attrs of [
-				`${gap}title="$x$"`, ` hidden${gap}title="$x$"`, ` title=${gap}"$x$"`,
+				`${gap}title="$x$"`, ` hidden${gap}title="$x$"`, ` title=${gap}"$x$"`, `${gap}data-$x$ class=ok`,
 				` title="one${gap}<div>$x$"`, ` class=sample${gap}title="$x$"`
 			]) {
 				literal(`<div>${prefix}<${tag}${attrs}>${body}</${tag}></div>`);

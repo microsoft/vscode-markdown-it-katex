@@ -45,7 +45,7 @@ const assignedTag = new RegExp(`<${rawName.source}` + /(?=\s(?:[^<>/=\\$+|]+=|[^
 // attribute list at the block boundary, not comparisons like "x<y + z".
 const blockOpener = /(?<=^[ \t]*)<[a-z][\w.-]*(?=\s)/;
 const splitOpener = /<[a-z][\w.-]*(?=(?:\s+[\w.:@\[\]-]+)*\s*\n$)/;
-const attributeContinuation = /^\s*(?:[\w.:@\[\]-]+\s+)*[\w.:@\[\]-]+\s*(?:=(?:\s*["']|[^<>]*>)|\/?>)/;
+const attributeContinuation = new RegExp(`^${rawAttributes.source}`);
 const markup = new RegExp([
     /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
     `${protectedTag.source}(?=${rawAttributes.source})`,
@@ -418,7 +418,7 @@ class HtmlContext {
     private readonly protectedTags: string[] = [];
     private openCounts?: Map<string, number>;
     private plaintext = false;
-    continuesAttributes = false;
+    followingInline?: string;
     private containers?: number[];
     until?: RegExp;
     private tag = '';
@@ -494,6 +494,11 @@ class HtmlContext {
 
     get protected(): boolean {
         return !!(this.plaintext || this.protectedTags.length || this.until || this.tag);
+    }
+
+    private get continuesAttributes(): boolean {
+        // Markdown-it trims the whitespace separating the name from the next block.
+        return !!this.followingInline && attributeContinuation.test(' ' + this.followingInline);
     }
 
     continueMarkup(src: string, pos: number, end = this.until?.exec(src.slice(pos))): number {
@@ -748,7 +753,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
         const src = token.content;
         const following = state.tokens[next];
         const continuation = following?.type === 'paragraph_open' ? state.tokens[next + 1] : following;
-        context.continuesAttributes = continuation?.type === 'inline' && attributeContinuation.test(continuation.content);
+        context.followingInline = continuation?.type === 'inline' ? continuation.content : undefined;
         candidates.lastIndex = 0;
         if (!enabled || !candidates.test(src)) {
             context.scan(src);
