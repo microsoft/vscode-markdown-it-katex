@@ -24,7 +24,7 @@ const blockSource = new WeakMap<Token, string>();
 export const protectedFences = new WeakSet<Token>();
 const rawTextNames = ['style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
 const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${name}\\s*>`, 'gi')]));
-const scriptMarker = /<!(?=--)|-->|<\/?script(?=[\t\n\f\r />])/gi;
+const scriptMarker = /<!(?=--)|<\/?script(?=[\t\n\f\r />])|>/gi;
 const protectedNames = `code|pre|svg|math|plaintext|script|${rawTextNames.join('|')}`;
 const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
 const protectedName = new RegExp(`^(?:${protectedNames})$`);
@@ -636,8 +636,11 @@ class HtmlContext {
         let match;
         while ((match = scriptMarker.exec(src))) {
             const marker = match[0];
-            if (marker === '-->') {
-                this.scriptState = 'data';
+            if (marker === '>') {
+                // Unlike an HTML comment, escaped script data does not end on --!>.
+                if (src.startsWith('-->', match.index - 2)) {
+                    this.scriptState = 'data';
+                }
             } else if (marker === '<!') {
                 if (this.scriptState === 'data') {
                     this.scriptState = 'escaped';

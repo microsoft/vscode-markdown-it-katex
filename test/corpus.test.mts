@@ -95,7 +95,7 @@ function scriptData(body: string) {
 }
 
 test('escaped script data only resumes math after the actual script end tag', () => {
-	for (const prefix of ['', '<!--', '<!-->', '<!--->', '<!-- text -->']) {
+	for (const prefix of ['', '<!--', '<!-->', '<!--->', '<!-- text -->', '<!-- text --!>']) {
 		for (const nested of ['<script>', '<ScRiPt type=x>', '<script/>', '<scripture>', '<script>-->', '<script></script><script>']) {
 			for (const gap of ['', '\n', '\n\n']) {
 				scriptData(prefix + nested + gap);
