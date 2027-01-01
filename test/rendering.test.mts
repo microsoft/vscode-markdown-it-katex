@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import katex from 'katex';
 import MarkdownIt from 'markdown-it';
 import plugin from '@vscode/markdown-it-katex';
+import { parseFragment, serialize } from 'parse5';
 
 const plain = new MarkdownIt({ html: true });
 const md = new MarkdownIt({ html: true }).use(plugin);
@@ -100,7 +101,7 @@ c = c
 \end{split}
 \end{equation}`;
 	for (const tex of [equation, split]) {
-		assert.equal(bare.render(`start\n${tex}\nend\n`), `<p>start${block(tex)}end</p>\n`);
+		assert.equal(bare.render(`start\n${tex}\nend\n`), `<p>start${embedded(tex)}\nend</p>\n`);
 	}
 	const cases = String.raw`\begin{equation}
 f(x) = \begin{cases}
@@ -108,7 +109,36 @@ f(x) = \begin{cases}
 1 & \text{otherwise}
 \end{cases}
 \end{equation}`;
-	assert.equal(bare.render(`Consider\n${cases}\n`), `<p>Consider${block(cases)}</p>\n`);
+	assert.equal(bare.render(`Consider\n${cases}\n`), `<p>Consider${embedded(cases)}</p>\n`);
+});
+
+test('bare displays preserve their parent, adjacent equations and trailing Markdown in the DOM', () => {
+	const dom = (html: string) => serialize(parseFragment(html));
+	for (const tex of ['\\begin{equation}x\\end{equation}', '\\begin{equation}\n\\begin{split}a&=b\\end{split}\n\\end{equation}']) {
+		assert.equal(dom(bare.render(`${tex}\n${tex}`)), dom(block(tex) + block(tex)));
+		assert.equal(dom(bare.render(`${tex}\nbefore\n${tex}`)), dom(`${block(tex)}<p>before${embedded(tex)}</p>\n`));
+		for (const [prefix, indent] of [['', ''], ['> ', '> '], ['- ', '  ']]) {
+			const wrap = (s: string) => prefix + s.replaceAll('\n', '\n' + indent);
+			for (const [src, expected] of [
+				[`before\n${tex}\nafter`, 'beforeMATH\nafter'],
+				[`before\n${tex} after $y$`, 'beforeMATH after $y$'],
+				[`before\n${tex}\n${tex}\nafter`, 'beforeMATHMATH\nafter'],
+				[`${tex} after $y$`, 'MATH after $y$'],
+			]) {
+				assert.equal(dom(bare.render(wrap(src))), dom(md.render(wrap(expected)).replaceAll('MATH', () => embedded(tex))), src);
+			}
+		}
+	}
+});
+
+test('unmatched or mismatched bare environments preserve line breaks and following Markdown', () => {
+	for (const body of ['\\begin{equation}x', '\\begin{equation}x\\end{align}', '\\begin{equation}\\begin{split}x\\end{equation}',
+		'\\begin{equation}x\\\\end{equation}', '\\begin{equation}x % \\end{equation}']) {
+		for (const prefix of ['', 'before\n', '> before\n> ', '- before\n  ']) {
+			const source = `${prefix}${body}\n\n# After\n\n$z$`;
+			assert.equal(bare.render(source), md.render(source), source);
+		}
+	}
 });
 
 test('nested and adjacent environments do not terminate a bare block early', () => {

@@ -30,10 +30,11 @@ The angle tests vary spacing at each token boundary and compare formulas with
 HTML-disabled parsing and genuine tags with plain markdown-it. The corpus uses
 parse5's tokenizer modes and HTML trees to test text-only elements, escaped
 script data, split tags and end tags implied by a sibling or ancestor.
-The corpus checks entity decoding against the formula's ancestors in stock
-markdown-it output, including after blockquotes, list items, headings and
-table cells. It also checks that literal displays preserve subsequent Markdown
-blocks and their source lines.
+The corpus inserts formulas between tags as well as after complete fragments,
+and checks entity decoding against the formula's ancestors in stock markdown-it
+output. It covers generated paragraphs, foreign content and malformed markup.
+Rendering tests also check the parsed DOM around bare equations so that browser
+repairs to invalid nested paragraphs are visible.
 
 [CI](.github/workflows/npm.yml) runs on pull requests and pushes to `main`.
 It tests both the locked markdown-it version and VS Code's version (14.3.3), with two additional
@@ -45,8 +46,9 @@ checks. Set either environment variable before `npm test` to repeat that check l
   `markdown-it` fixture directory, html5lib's `tokenizer`, the jQuery API's
   `entries` and `wpt` with the selected Web Platform Tests HTML tree-construction
   `.dat` files. Tests compare unmodified Markdown examples with stock markdown-it
-  in default and HTML math modes, then insert math into upstream examples
-  where it should remain literal. Use the versions pinned in the workflow.
+  in default and HTML math modes. They check html5lib text references and
+  insert math into upstream examples to verify where it renders and where
+  it stays literal. Use the versions pinned in the workflow.
 
 ## Usage
 
@@ -172,6 +174,11 @@ Text following a same-line closing `$$` stays in the paragraph.
 Set `enableLatexDelimiters` to `true` to use `\(x\)` for inline math and
 `\[x\]` for display math, including multiline displays.
 
+Set `enableBareBlocks` to `true` to render matching `\begin{...}` and
+`\end{...}` environments starting on their own line without dollar signs.
+An environment immediately following prose uses an embedded display, leaving
+trailing text and subsequent equations in the same paragraph.
+
 With Markdown-it's `html` enabled, inline formatting tags can surround math,
 as in `Mean <span>$x$</span>`. For math in **raw HTML blocks** such as
 `<div>...</div>`, enable inline and display math separately:
@@ -193,11 +200,14 @@ elements such as `script`, `style`, `title`, `textarea` and `noscript`.
 The obsolete `<plaintext>` element makes the rest of the input literal, even
 after `</plaintext>`. Image descriptions retain formula text instead of
 inserting typeset HTML in the `alt` attribute.
-Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
+Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. HTML text
+references such as `&lt` and `&#60` also work without a semicolon. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
-If a blockquote, list item, heading or table cell implicitly closes the HTML
+If a paragraph, blockquote, list item, heading or table cell implicitly closes the HTML
 element, formulas outside it keep their Markdown character references.
+For example, `Before <span>one` does not enclose the next paragraph. A block
+element such as `<div>` can enclose multiple paragraphs.
 A trailing slash on a non-void HTML tag such as `<span/>` does not close it.
 Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Bare identifiers
 in angle brackets can include spaces or tabs before `>`. Expressions such as

@@ -122,7 +122,7 @@ function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolea
     if (!silent) {
         const token = state.push(match.display ? 'math_inline_block' : 'math_inline', 'math', 0);
         token.markup = match.markup;
-        token.content = decodeHtmlMath(match.content, state.md, state.tokens);
+        token.content = decodeHtmlMath(match.content, state);
     }
     state.pos = match.end;
     return true;
@@ -266,6 +266,37 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
     return false;
 }
 
+const environmentEnds = new WeakMap<StateBlock | StateInline, Map<number, number>>();
+
+// Index once per input so a run of unmatched openers never rescans the suffix.
+function environmentEnd(state: StateBlock | StateInline, start: number): number | undefined {
+    let ends = environmentEnds.get(state);
+    if (!ends) {
+        ends = new Map();
+        const stack: { name: string; start: number }[] = [];
+        const commands = /\\[\\%]|%[^\n]*|\\(begin|end)[ \t]*\{([^{}\n]+)\}/g;
+        let match;
+        while ((match = commands.exec(state.src))) {
+            if (!match[1]) {
+                continue;
+            }
+            const name = match[2].trim();
+            if (match[1] === 'begin') {
+                stack.push({ name, start: match.index });
+            } else {
+                const opener = stack.pop();
+                if (opener?.name === name) {
+                    ends.set(opener.start, commands.lastIndex);
+                } else {
+                    stack.length = 0;
+                }
+            }
+        }
+        environmentEnds.set(state, ends);
+    }
+    return ends.get(start);
+}
+
 function blockBareMath(state: StateBlock, start: number, end: number, silent: boolean): boolean {
     const startPos = state.bMarks[start] + state.tShift[start];
     const startMax = state.eMarks[start];
@@ -284,8 +315,9 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         return false;
     }
 
-    if (start > 0) {
-        // Previous line must be blank for bare blocks. There are instead handled by inlineBareBlock
+    const previous = state.tokens.at(-1);
+    if (start > 0 && !(previous?.type === 'math_block' && previous.map?.[1] === start)) {
+        // Environments immediately following prose belong to the inline parser.
         const previousStart = state.bMarks[start - 1] + state.tShift[start - 1];
         const previousEnd = state.eMarks[start - 1];
         const previousLine = state.src.slice(previousStart, previousEnd);
@@ -294,19 +326,15 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         }
     }
 
+    const close = environmentEnd(state, startPos);
+    if (!close || close > state.eMarks[end - 1]) {
+        return false;
+    }
     if (silent) {
         return true;
     }
 
-    const beginEndStack: string[] = [];
-    let next = start;
-    let lastLine: string | undefined;
-    let found = false;
-    outer: for (; !found; next++) {
-        if (next >= end) {
-            break;
-        }
-
+    for (let next = start; next < end; next++) {
         const pos = state.bMarks[next] + state.tShift[next];
         const max = state.eMarks[next];
 
@@ -324,74 +352,37 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         if (boundary) {
             return false;
         }
-        for (const match of line.matchAll(/(\\begin|\\end)\s*\{([^{}]+)\}/g)) {
-            if (match[1] === '\\begin') {
-                beginEndStack.push(match[2].trim());
-            } else if (match[1] === '\\end') {
-                beginEndStack.pop();
-                if (!beginEndStack.length) {
-                    lastLine = state.src.slice(pos, max);
-                    found = true;
-                    break outer;
-                }
+        if (close <= max) {
+            if (state.src.slice(close, max).trim()) {
+                return false;
             }
+            const content = (state.getLines(start, next, state.tShift[start], true) + line).trim();
+            pushDisplay(state, start, { markup: '$$', next: next + 1, content });
+            return true;
         }
     }
-
-    state.line = next + 1;
-
-    const token = state.push('math_block', 'math', 0);
-    token.block = true;
-    token.content = (state.getLines(start, next, state.tShift[start], true) + (lastLine ?? '')).trim()
-    token.map = [start, state.line];
-    token.markup = '$$';
-    rememberBlockSource(state, token);
-    return true;
+    return false;
 }
 
 function inlineBareBlock(state: StateInline, silent: boolean): boolean {
-    const text = state.src.slice(state.pos);
-
-    // Make sure this is not a normal bare block
-    if (!/^\n\\begin/.test(text) || isLiteral(state.tokens)) {
+    if (state.pos !== 0 && state.src[state.pos] !== '\n') {
         return false;
     }
-    state.pos += 1;
-
-    if (silent) {
-        return true;
-    }
-
-    const lines = text.split(/\n/g).slice(1);
-
-    let foundLine: number | undefined;
-    const beginEndStack: string[] = [];
-    outer: for (var i = 0; i < lines.length; ++i) {
-        const line = lines[i];
-        for (const match of line.matchAll(/(\\begin|\\end)\s*\{([^{}]+)\}/g)) {
-            if (match[1] === '\\begin') {
-                beginEndStack.push(match[2].trim());
-            } else if (match[1] === '\\end') {
-                beginEndStack.pop();
-                if (!beginEndStack.length) {
-                    foundLine = i;
-                    break outer;
-                }
-            }
-        }
-    }
-
-    if (typeof foundLine === 'undefined') {
+    const start = state.src[state.pos] === '\n' ? state.pos + 1 : state.pos;
+    if (!state.src.startsWith('\\begin', start) || isLiteral(state.tokens)) {
         return false;
     }
-
-    const endIndex = lines.slice(0, foundLine + 1).reduce((p, c) => p + c.length, 0) + foundLine + 1;
-
-    const token = state.push('math_inline_bare_block', 'math', 0);
-    token.block = true;
-    token.markup = "$$";
-    token.content = text.slice(1, endIndex)
-    state.pos = state.pos + endIndex;
+    const close = environmentEnd(state, start);
+    if (!close || close > state.posMax) {
+        return false;
+    }
+    if (!silent) {
+        const token = state.push('math_inline_bare_block', 'math', 0);
+        token.block = true;
+        token.markup = '$$';
+        token.content = decodeHtmlMath(state.src.slice(start, close), state);
+    }
+    state.pos = close;
     return true;
 }
 
@@ -505,7 +496,7 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
 
     md.renderer.rules.math_inline = inlineRenderer;
     md.renderer.rules.math_inline_block = (tokens, idx) => katexBlockRenderer(tokens[idx].content, 'span');
-    md.renderer.rules.math_inline_bare_block = blockRenderer;
+    md.renderer.rules.math_inline_bare_block = md.renderer.rules.math_inline_block;
     md.renderer.rules.math_block = blockRenderer;
 
     // Markdown-it skips unknown tokens when turning image descriptions into

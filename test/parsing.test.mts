@@ -297,7 +297,9 @@ test('Markdown math decodes entities across blank lines independently of raw HTM
 		}
 	}
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
-	assert.deepEqual(math(md, 'Before <span>\n\n\\(a &lt; b\\)\n\n</span> after'), [['math_inline', 'a < b']]);
+	assert.deepEqual(math(md, 'Before <span>\n\n\\(a &lt; b\\)\n\n</span> after'), [['math_inline', 'a &lt; b']]);
+	assert.deepEqual(math(md, '<span>\n\n\\(a &lt b\\)\n\n</span>'), [['math_inline', 'a < b']]);
+	assert.deepEqual(math(md, 'Before <b>\n\n\\(a &lt b\\)\n\n</b> after'), [['math_inline', 'a < b']]);
 	assert.deepEqual(math(md, '<div>\n\n$a &lt; b$\n\n</div>\n\n$x &lt; y$'), [['math_inline', 'a < b'], ['math_inline', 'x &lt; y']]);
 });
 

@@ -165,7 +165,7 @@ test('equivalent HTML trees with omitted end tags restore Markdown entity handli
 
 // Compare the probe's ancestors, not serialized trees: a missing end tag can
 // move a newline inside a div without changing where the formula belongs.
-function probeAncestors(node: DefaultTreeAdapterTypes.Node): string[] | undefined {
+function probeAncestors(node: DefaultTreeAdapterTypes.Node): DefaultTreeAdapterTypes.Element[] | undefined {
 	if (defaultTreeAdapter.isTextNode(node) && node.value.includes('PROBE')) {
 		return [];
 	}
@@ -173,7 +173,10 @@ function probeAncestors(node: DefaultTreeAdapterTypes.Node): string[] | undefine
 		for (const child of node.childNodes) {
 			const ancestors = probeAncestors(child);
 			if (ancestors) {
-				return [node.nodeName, ...ancestors];
+				if (defaultTreeAdapter.isElementNode(node) && !node.attrs.some(attr => attr.name === 'data-markdown-paragraph')) {
+					ancestors.push(node);
+				}
+				return ancestors;
 			}
 		}
 	}
@@ -181,19 +184,144 @@ function probeAncestors(node: DefaultTreeAdapterTypes.Node): string[] | undefine
 
 const protectedElements = ['pre', 'code', 'svg', 'math', 'script', 'style', 'title', 'textarea', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
 
+function protectedAncestor(element: DefaultTreeAdapterTypes.Element) {
+	return element.namespaceURI !== html.NS.HTML || protectedElements.includes(element.tagName);
+}
+
 // Only the probe can become math. Any other dollars are in attributes or
-// protected text. In these templates the only Markdown wrapper is a paragraph.
+// protected text. Distinguish generated paragraphs from an explicit <p>.
 function checkScope(template: string, inline = false) {
-	const ancestors = probeAncestors(parseFragment(inline ? plain.renderInline(template) : plain.render(template)));
+	const reference = inline ? plain.parseInline(template, {}) : plain.parse(template, {});
+	for (const token of reference) {
+		if (token.type === 'paragraph_open') {
+			token.attrSet('data-markdown-paragraph', '');
+		}
+	}
+	const ancestors = probeAncestors(parseFragment(plain.renderer.render(reference, plain.options, {})));
 	assert.ok(ancestors, template);
-	const literal = ancestors.some(name => protectedElements.includes(name));
-	const inside = ancestors.some(name => name !== '#document-fragment' && name !== 'p');
+	const literal = ancestors.some(protectedAncestor);
+	const inside = ancestors.length > 0
+		|| reference.some(t => t.type === 'html_block' && t.content.includes('PROBE'));
 	const source = template.replace('PROBE', '$z &lt; y$');
 	const tokens = (inline ? md.parseInline(source, {}) : md.parse(source, {})).flatMap(token => token.children ?? token);
 	assert.deepEqual(tokens.filter(token => token.tag === 'math').map(token => token.content),
 		literal ? [] : [inside ? 'z < y' : 'z &lt; y'], source);
 	cases++;
 }
+
+function checkReference(input: string, expected: string) {
+	for (const prefix of ['a', String.raw`\alpha \{b\} \\`]) {
+		const source = `<div>$${prefix} ${input} z$</div>`;
+		assert.deepEqual(md.parse(source, {}).filter(t => t.tag === 'math').map(t => t.content), [`${prefix} ${expected} z`], source);
+		cases++;
+	}
+}
+
+test('HTML text references decode once, preserving TeX and ordinary Markdown', () => {
+	for (const input of ['&lt', '&lt;', '&#60', '&#x3C', '&#X3c;', '&ltX', '&lt=', '&notin', '&alpha', '&amp;lt;', '&#0;', '&#x80;', '&unknown;']) {
+		const text = parseFragment(input).childNodes[0];
+		assert.ok(defaultTreeAdapter.isTextNode(text));
+		checkReference(input, text.value);
+		for (const formula of [`$a ${input} b$`, `$$a ${input} b$$`, `\\(a ${input} b\\)`, `\\[a ${input} b\\]`]) {
+			const source = `<div>\n\n${formula}\n\n</div>\n\n${formula}`;
+			const tokens = md.parse(source, {}).flatMap(t => t.children ?? t);
+			assert.deepEqual(tokens.filter(t => t.tag === 'math').map(t => t.content.trim()), [`a ${text.value} b`, `a ${input} b`], source);
+			cases++;
+		}
+	}
+});
+
+test('generated paragraphs close inline elements, not reconstructed formatting or new blocks', () => {
+	for (const tag of ['span', 'abbr', 'kbd', 'mark', 'sub', 'sup', 'x-probe', 'b', 'i', 'em', 'strong', 'a', 'code', 'div', 'section', 'pre']) {
+		checkScope(`Before <${tag}>one\n\nPROBE`);
+		checkScope(`Before <${tag}>\n\nPROBE\n\n</${tag}> after`);
+		checkScope(`<${tag}>\n\nPROBE\n\n</${tag}>`);
+		checkScope(`Before <${tag}><div>block\n\nPROBE\n\n</div>`);
+		checkScope(`Before <${tag}><div>block</div> PROBE`);
+		checkScope(`Before <${tag}><div>block</div> PROBE\n\n<pre></pre>`);
+	}
+});
+
+test('mismatched end tags respect intervening special elements', () => {
+	for (const outer of ['div', 'section', 'article', 'aside', 'blockquote', 'details', 'header', 'footer', 'main', 'figure', 'fieldset', 'nav', 'ul', 'ol']) {
+		for (const generic of ['span', 'abbr', 'kbd', 'x-probe']) {
+			for (const inner of [outer, 'mark']) {
+				const start = `<${outer}><${generic}><${inner}>text</${generic}>`;
+				checkScope(`${start}</${inner}>\n\nPROBE\n\n</${outer}>`);
+				checkScope(`${start}</${inner}></${outer}>\n\nPROBE`);
+			}
+		}
+	}
+	for (const child of ['object', 'applet', 'marquee', 'button', 'em', 'tr']) {
+		checkScope(`<b><table><${child}></table> PROBE <b>`);
+	}
+	for (const tag of ['em', 'code']) {
+		checkScope(`<div><div><${tag}>one</div>\n\nparagraph\n\n</div>\n\nPROBE`);
+		checkScope(`<div><div><${tag}>one</div>\n\nparagraph\n\n</div></${tag}>\n\nPROBE`);
+	}
+});
+
+test('foreign content breaks out at HTML tags but not at integration points', () => {
+	for (const [root, nested] of [['svg', 'g'], ['math', 'mrow']]) {
+		for (const name of [...Object.values(html.TAG_NAMES), 'font color=red', 'font size="2"', 'font face=test', 'font title="color"', '/br', '/p']) {
+			for (const prefix of ['', `<${nested}>`]) {
+				checkScope(`<div><${root}>${prefix}<${name}>PROBE</${root}></div>`);
+			}
+		}
+		for (const point of ['foreignObject', 'desc', 'title', 'mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml',
+			'annotation-xml encoding="text/html"', 'annotation-xml encoding="text&#47;html"', 'annotation-xml encoding="application/xhtml+xml"', 'annotation-xml encoding="application/xml"']) {
+			for (const tag of ['p', 'div', 'span']) {
+				checkScope(`<div><${root}><${point}><${tag}>PROBE</${tag}></${point.split(' ')[0]}></${root}></div>`);
+			}
+		}
+	}
+	for (const [root, point] of [['svg', 'foreignObject'], ['svg', 'desc'], ['math', 'mi'], ['math', 'mtext']]) {
+		const start = `<div><${root}><${point}>`;
+		const end = `</${point}></${root}>`;
+		for (const child of ['span', 'p', 'div']) {
+			checkScope(`${start}<${child}>text</${child}>${end} PROBE</div>`);
+			checkScope(`${start}<${child}>text${end} PROBE</div>`);
+		}
+		checkScope(`<div><${root}><${point}/><p>PROBE</p></${root}></div>`);
+		checkScope(`${start}<svg><p>PROBE</p></svg>${end}</div>`);
+		checkScope(`${start}<${root}>text${end} PROBE</div>`);
+		checkScope(`${start}<span><${root}>text${end} PROBE</div>`);
+	}
+	for (const child of ['mglyph', 'malignmark']) {
+		checkScope(`<div><math><mi><${child}><span>text</span></mi></math> PROBE</div>`);
+	}
+	for (const point of ['foreignObject', 'title', 'desc']) {
+		const start = `<div><math><annotation-xml><svg><${point}>`;
+		const end = `</${point}></svg></annotation-xml></math></div>`;
+		checkScope(`${start}<p>PROBE</p>${end}`);
+		checkScope(`${start}<p>text</p>${end}\n\nPROBE`);
+	}
+});
+
+function checkDeclaration(start: string) {
+	for (const gap of ['', '\n', '\n\n']) {
+		const prefix = `<div>${start} $x$${gap}end>`;
+		checkScope(`${prefix} PROBE</div>`);
+		checkScope(`${prefix}</div>\n\nPROBE`);
+	}
+}
+
+test('declarations and processing instructions end at the first angle outside foreign CDATA', () => {
+	for (const prefix of ['<?note', '<?note attr="', '<![CDATA[', '<![cdata[', '<!unknown']) {
+		checkDeclaration(prefix);
+	}
+	for (const tag of ['svg', 'math']) {
+		// Start a raw block after a blank line so Markdown-it emits a literal ]]>.
+		for (const gap of ['', '\n', '\n\n<div>']) {
+			checkScope(`<div><${tag}><![CDATA[> <p>$x$${gap}]]></${tag}> PROBE</div>`);
+		}
+		checkScope(`<div><${tag}><?note> <p>PROBE</p></${tag}></div>`);
+	}
+	for (const markup of ['<?note>', '<![CDATA[>', '<!unknown>']) {
+		const source = `<div>${markup} $x$</div>\n\n$y$`;
+		assert.equal(md.render(source), plain.render(source.replace('$x$', 'MATH(x)').replace('$y$', 'MATH(y)')));
+	}
+});
 
 test('slashes on start tags distinguish HTML elements, void elements and foreign content', () => {
 	for (const tag of ['span', 'b', 'i', 'a', 'em', 'strong', 'mark', 'small', 'u', 's', 'font', 'abbr', 'sub', 'sup', 'x-probe',
@@ -291,8 +419,8 @@ test('Markdown container exits restore the HTML context of subsequent formulas',
 			const source = template.replace('TAG', tag);
 			const ancestors = probeAncestors(parseFragment(plain.render(source)));
 			assert.ok(ancestors, source);
-			const literal = ancestors.some(name => protectedElements.includes(name));
-			const expected = literal ? [] : [ancestors.includes(tag) || ancestors.includes('div') ? 'z < y' : 'z &lt; y'];
+			const literal = ancestors.some(protectedAncestor);
+			const expected = literal ? [] : [ancestors.some(node => node.tagName === tag || node.tagName === 'div') ? 'z < y' : 'z &lt; y'];
 			for (const formula of ['$z &lt; y$', '$$z &lt; y$$', '\\(z &lt; y\\)', '\\[z &lt; y\\]']) {
 				const input = source.replace('PROBE', () => formula);
 				for (const parser of parsers) {
@@ -416,7 +544,30 @@ if (upstream) {
 		}
 		assert.ok(inputs.size, 'No WPT tree-construction inputs');
 		for (const input of inputs) {
+			checkScope(`${input}\n\nPROBE`);
 			checkScope(`<div>${input}</div>\n\nPROBE`);
+			const positions = new Set<number>();
+			for (const tag of input.matchAll(/<\/?[a-z][^>]*>/gi)) {
+				positions.add(tag.index!);
+				positions.add(tag.index! + tag[0].length);
+			}
+			for (const pos of positions) {
+				const marked = `${input.slice(0, pos)} PROBE ${input.slice(pos)}`;
+				checkScope(marked);
+				checkScope(`<div>${marked}</div>`);
+			}
+		}
+	});
+	test('HTML text-mode character references from html5lib', () => {
+		for (const file of ['entities', 'namedEntities', 'numericEntities']) {
+			const { tests }: { tests: TokenizerCase[] } = JSON.parse(fs.readFileSync(path.join(upstream, 'tokenizer', `${file}.test`), 'utf8'));
+			for (const { input, output, doubleEscaped } of tests) {
+				if (!doubleEscaped && input.startsWith('&') && output.length === 1 && output[0][0] === 'Character') {
+					const value = output[0][1];
+					assert.ok(typeof value === 'string');
+					checkReference(input, value);
+				}
+			}
 		}
 	});
 	test('unmodified CommonMark and markdown-it examples', t => {
@@ -444,6 +595,8 @@ if (upstream) {
 				}
 				if (t.initialStates?.includes('Script data state') && (!t.lastStartTag || t.lastStartTag === 'script')) {
 					scriptData(t.input);
+				} else if (!t.initialStates && /^<(?:\?|!(?!--|doctype))/i.test(t.input) && t.output[0]?.[0] === 'Comment') {
+					checkDeclaration(t.input.split('>')[0]);
 				} else if (!t.initialStates && t.output.some(token => token[0] === 'EndTag')) {
 					const end = /<\/[a-z]+([^<]*>)$/i.exec(t.input);
 					if (end) {

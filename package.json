@@ -62,6 +62,7 @@
     },
     "license": "MIT",
     "dependencies": {
+        "entities": "^4.5.0",
         "katex": "^0.19.1"
     },
     "devDependencies": {
