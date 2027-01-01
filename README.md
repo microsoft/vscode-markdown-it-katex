@@ -32,8 +32,8 @@ parse5's tokenizer modes and HTML trees to test text-only elements, escaped
 script data, split tags and end tags implied by a sibling or ancestor.
 A trailing formula checks that entity decoding resumes in the correct context.
 
-[CI](.github/workflows/npm.yml) runs on pushes and pull requests. It tests both
-the locked markdown-it version and VS Code's version (14.3.3), with two additional
+[CI](.github/workflows/npm.yml) runs on pull requests and pushes to `main`.
+It tests both the locked markdown-it version and VS Code's version (14.3.3), with two additional
 checks. Set either environment variable before `npm test` to repeat that check locally:
 
 - `KATEX_TEST_BASELINE`: path to `dist/index.js` in a compiled checkout of
