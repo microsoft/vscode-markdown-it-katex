@@ -8,7 +8,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { closesProtectedHtml, containsHtml, decodeHtmlMath, finishInline, handleMathInHtml, hasHtml, isLiteral, rememberBlockSource } from './html';
+import { closesProtectedHtml, containsHtml, decodeHtmlMath, finishInline, handleMathInHtml, hasHtml, isLiteral, protectedFences, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -526,7 +526,7 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
         const originalFenceRenderer = md.renderer.rules.fence;
         md.renderer.rules.fence = function (tokens: Token[], idx: number, options, env, self) {
             const token = tokens[idx];
-            if (token.info.trim().toLowerCase() === mathLanguageId && enableFencedBlocks) {
+            if (token.info.trim().toLowerCase() === mathLanguageId && !protectedFences.has(token)) {
                 return katexBlockRenderer(token.content) + '\n';
             } else {
                 return originalFenceRenderer?.call(this, tokens, idx, options, env, self) || '';

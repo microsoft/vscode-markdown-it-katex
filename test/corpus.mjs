@@ -3,26 +3,27 @@
  *  Licensed under the MIT License. See LICENSE in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const mdIt = require('markdown-it');
-const mdk = require('@vscode/markdown-it-katex');
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import mdIt from 'markdown-it';
+import mdk from '@vscode/markdown-it-katex';
+import { defaultTreeAdapter, html, Parser, parseFragment, serialize, TokenizerMode } from 'parse5';
 
 const plain = mdIt({ html: true, linkify: true });
 const md = mdIt({ html: true, linkify: true }).use(mdk, {
 	enableMathInlineInHtml: true, enableMathBlockInHtml: true, enableLatexDelimiters: true
 });
-/** @type {import('markdown-it/lib/renderer').RenderRule} */
+/** @type {import('markdown-it/lib/renderer.js').RenderRule} */
 const markMath = (tokens, i) => `MATH(${tokens[i].content})`;
 md.renderer.rules.math_inline = markMath;
 let cases = 0;
 
 // Keep the entire Markdown rendering intact, including attributes and whitespace.
-// The trailing equation checks that protection ends at the right boundary.
+// The entity detects stale HTML context even when math resumes successfully.
 /** @param {string} source */
 function literal(source) {
-	assert.equal(md.render(`${source}\n\n$z$`), plain.render(`${source}\n\nMATH(z)`), source);
+	assert.equal(md.render(`${source}\n\n$z &lt; y$`), plain.render(`${source}\n\nMATH(z &lt; y)`), source);
 	cases++;
 }
 
@@ -58,10 +59,58 @@ for (const value of ['$', '$ x $', '$.get', '$x$', 'a > b $', 'a < b $']) {
 	}
 }
 
-for (const tag of ['code', 'pre', 'textarea', 'script', 'style', 'title', 'iframe', 'xmp', 'noembed', 'noframes']) {
+// Derive text-only elements from the HTML fragment tokenizer, independently
+// of the plugin's tag list. PLAINTEXT has no transition back to DATA.
+for (const tag of Object.values(html.TAG_NAMES)) {
+	const element = defaultTreeAdapter.createElement(tag, html.NS.HTML, []);
+	const mode = Parser.getFragmentParser(element, {}).tokenizer.state;
+	if (mode === TokenizerMode.DATA && tag !== 'code' && tag !== 'pre') {
+		continue;
+	}
 	for (const formula of ['$x$', '$$x$$', '\\(x\\)']) {
 		for (const context of ['Before TAG after', '<div>TAG</div>']) {
-			literal(context.replace('TAG', () => `<${tag}>${formula}</${tag}>`));
+			const source = context.replace('TAG', () => `<${tag}>${formula}</${tag}>`);
+			if (mode === TokenizerMode.PLAINTEXT) {
+				const document = `${source} $y$\n\n$z$`;
+				assert.equal(md.render(document), plain.render(document), document);
+				cases++;
+			} else {
+				literal(source);
+			}
+		}
+	}
+}
+
+// Move the block boundary independently of the start of the nested tag.
+for (const prefix of ['', ' ', 'text', 'text ', '\n', '\n  ']) {
+	for (const gap of [' ', '\n', '\n\n']) {
+		for (const tag of ['code', 'pre', 'span', 'x-widget']) {
+			const body = tag === 'code' || tag === 'pre' ? '$y$' : 'text';
+			for (const attrs of [
+				`${gap}title="$x$"`, ` hidden${gap}title="$x$"`, ` title=${gap}"$x$"`,
+				` title="one${gap}<div>$x$"`, ` class=sample${gap}title="$x$"`
+			]) {
+				literal(`<div>${prefix}<${tag}${attrs}>${body}</${tag}></div>`);
+			}
+		}
+	}
+}
+
+// Only omit end tags when the reference parser constructs the same tree.
+for (const explicit of [
+	'<ul><li>one</li><li>two</li></ul>', '<div><p>text</p></div>',
+	'<dl><dt>term</dt><dd>definition</dd></dl>', '<ruby>text<rt>note</rt></ruby>',
+	'<select><optgroup label="a"><option>one</option><option>two</option></optgroup></select>',
+	'<table><thead><tr><th>head</th></tr></thead><tbody><tr><td>cell</td></tr></tbody></table>'
+]) {
+	const expected = serialize(parseFragment(explicit));
+	const endings = explicit.match(/<\/\w+>/g) ?? [];
+	for (let mask = 1; mask < 1 << (endings.length - 1); mask++) {
+		let i = 0;
+		const source = explicit.replace(/<\/\w+>/g, end => mask & (1 << i++) ? '' : end);
+		if (serialize(parseFragment(source)) === expected) {
+			literal(`<section>${source}</section>`);
+			literal(source);
 		}
 	}
 }
@@ -109,7 +158,7 @@ for (const code of ['var $node = $( element );', '$(this).hide(); $("#id").show(
 // downloading third-party data during the normal test run.
 const [spec, tokenizer, entries] = process.argv.slice(2);
 if (spec || tokenizer || entries) {
-	assert.ok(spec && tokenizer && entries, 'Usage: node test/corpus.js <spec.json> <tokenizer directory> <entries directory>');
+	assert.ok(spec && tokenizer && entries, 'Usage: node test/corpus.mjs <spec.json> <tokenizer directory> <entries directory>');
 	const examples = JSON.parse(fs.readFileSync(spec, 'utf8'));
 	let images = 0;
 	for (const { markdown } of examples) {

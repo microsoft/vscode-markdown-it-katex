@@ -12,6 +12,8 @@
 - Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
 - Protected dollar signs in HTML attributes, including mixed boolean and assigned attributes, custom elements and inline tags following a literal dollar sign.
+- Protected nested tags split by blank lines, `noscript` content and everything after `<plaintext>`, including fenced math.
+- Fixed HTML entity decoding leaking into later Markdown formulas when elements such as `li` omit their end tags.
 - Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown, including when a closing tag spans two lines. Resumed math after a blockquote or list item closes a `pre` element.
 - Preserved the source map of each raw HTML block containing math so preview markers no longer split paragraphs.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.

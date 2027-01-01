@@ -21,9 +21,10 @@ type FormulaEnd = (start: number, index: number) => number;
 
 const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
-const rawTextNames = ['script', 'style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes'];
+export const protectedFences = new WeakSet<Token>();
+const rawTextNames = ['script', 'style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
 const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${name}\\s*>`, 'gi')]));
-const protectedNames = `code|pre|svg|math|${rawTextNames.join('|')}`;
+const protectedNames = `code|pre|svg|math|plaintext|${rawTextNames.join('|')}`;
 const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
 const protectedName = new RegExp(`^(?:${protectedNames})$`);
 const protectedClose = new RegExp(`</(?:${protectedNames})\\s*>`, 'i');
@@ -40,16 +41,18 @@ const rawMathTag = new RegExp(`<${rawName.source}` + /(?=\s[^<>]*(?:\$|\\(?:\(|\
 // A quoted value disambiguates unusual names. Otherwise don't scan through
 // TeX commands, delimiters or operators looking for "=".
 const assignedTag = new RegExp(`<${rawName.source}` + /(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/.source);
-// Only carry a nested opener across blocks when it starts a line and has
-// attribute syntax or a protected name. Matching all names splits "$$x\n<y + z$$".
+// A nested tag can start partway through a line. Only carry an unfinished
+// attribute list at the block boundary, not comparisons like "x<y + z".
 const blockOpener = /(?<=^[ \t]*)<[a-z][\w.-]*(?=\s)/;
-const splitAttributes = /(?:[ \t]+[\w.:@\[\]-]+)*[ \t]*\n/;
+const splitOpener = /<[a-z][\w.-]*(?=(?:\s+[\w.:@\[\]-]+)*\s*\n$)/;
+const attributeContinuation = /^\s*(?:[\w.:@\[\]-]+\s+)*[\w.:@\[\]-]+\s*(?:=(?:\s*["']|[^<>]*>)|\/?>)/;
 const markup = new RegExp([
     /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
     `${protectedTag.source}(?=${rawAttributes.source})`,
-    `(?<=\\n[ \\t]*)(?:${protectedTag.source}(?=${splitAttributes.source})|${assignedTag.source})`,
+    `(?<=\\n[ \\t]*)${assignedTag.source}`,
     `(${assignedTag.source})`,
     `(${rawMathTag.source})(?=${rawAttributes.source})`,
+    `(${splitOpener.source})`,
 ].join('|'), 'gi');
 const rawLookahead = new RegExp(markup);
 const inlineLookahead = new RegExp(/\\[\\`<]|`/.source + '|' + markup.source, 'gi');
@@ -351,7 +354,7 @@ class TagPairs {
                         paired.add(formula.end);
                         // Rejecting one angle makes its siblings real tags too.
                         for (const name of formula.tags) {
-                            probe.openTags.push(name);
+                            probe.openTag(name);
                         }
                         break;
                     }
@@ -413,6 +416,9 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
     private readonly protectedTags: string[] = [];
+    private openCounts?: Map<string, number>;
+    private plaintext = false;
+    continuesAttributes = false;
     private containers?: number[];
     until?: RegExp;
     private tag = '';
@@ -420,6 +426,38 @@ class HtmlContext {
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
     constructor(private readonly onTag?: (tag: string) => void, readonly openTags: string[] = []) {}
+
+    openTag(name: string) {
+        this.openTags.push(name);
+        if (this.openCounts) {
+            this.openCounts.set(name, (this.openCounts.get(name) ?? 0) + 1);
+        }
+    }
+
+    private closeTag(name: string) {
+        if (!this.openCounts && this.openTags.at(-1) === name) {
+            this.openTags.pop();
+            return;
+        }
+        // An ancestor end tag closes intervening elements, e.g. <ul><li>one</ul>.
+        // Index only on a mismatch so repeated stray closers never rescan the stack.
+        if (!this.openCounts) {
+            this.openCounts = new Map();
+            for (const tag of this.openTags) {
+                this.openCounts.set(tag, (this.openCounts.get(tag) ?? 0) + 1);
+            }
+        }
+        if (!this.openCounts.get(name)) {
+            return;
+        }
+        while (this.openTags.length) {
+            const tag = this.openTags.pop()!;
+            this.openCounts.set(tag, this.openCounts.get(tag)! - 1);
+            if (tag === name) {
+                break;
+            }
+        }
+    }
 
     trackContainer(token: Token) {
         if (token.type === 'blockquote_open' || token.type === 'list_item_open') {
@@ -455,7 +493,7 @@ class HtmlContext {
     }
 
     get protected(): boolean {
-        return !!(this.protectedTags.length || this.until || this.tag);
+        return !!(this.plaintext || this.protectedTags.length || this.until || this.tag);
     }
 
     continueMarkup(src: string, pos: number, end = this.until?.exec(src.slice(pos))): number {
@@ -484,17 +522,18 @@ class HtmlContext {
                     this.protectedTags.pop();
                 } else if (protectedName.test(this.tag)) {
                     const foreign = top === 'svg' || top === 'math' || this.tag === 'svg' || this.tag === 'math';
-                    if (!foreign || src[pos - 2] !== '/' || this.attribute === 'unquoted') {
+                    if (this.tag === 'plaintext') {
+                        // The HTML tokenizer never leaves PLAINTEXT, even for </plaintext>.
+                        this.plaintext = !this.protectedTags.includes('svg') && !this.protectedTags.includes('math');
+                    } else if (!foreign || src[pos - 2] !== '/' || this.attribute === 'unquoted') {
                         this.protectedTags.push(this.tag);
                     }
                 } else if (!this.protectedTags.length) {
                     this.onTag?.(this.tag);
                     if (this.tag[0] === '/') {
-                        if (this.tag.slice(1) === this.openTags.at(-1)) {
-                            this.openTags.pop();
-                        }
+                        this.closeTag(this.tag.slice(1));
                     } else if (this.tag !== '!' && src[pos - 2] !== '/' && !voidTag.test(this.tag)) {
-                        this.openTags.push(this.tag);
+                        this.openTag(this.tag);
                     }
                 }
                 this.tag = '';
@@ -516,7 +555,8 @@ class HtmlContext {
     private assignedTagEnd(src: string, name: string, pos: number): number | undefined {
         this.tag = name.slice(1).toLowerCase();
         const end = this.continueTag(src, pos, true);
-        if (!this.tag) {
+        if (!this.tag || (end === src.length && src.endsWith('\n')
+            && (this.quote || this.attribute === 'beforeValue' || protectedName.test(this.tag) || this.continuesAttributes))) {
             return end;
         }
         this.tag = this.quote = '';
@@ -529,7 +569,7 @@ class HtmlContext {
         text?(start: number, end: number): void;
     }, inline?: StateInline, pos = 0) {
         const pattern = inline ? inlineLookahead : this.onTag ? rawLookahead : markup;
-        while (pos < src.length) {
+        while (!this.plaintext && pos < src.length) {
             if (this.until || this.tag) {
                 pos = this.continueMarkup(src, pos);
                 if (pos < 0) {
@@ -553,6 +593,9 @@ class HtmlContext {
                 // An assignment may be prose ("a<b and n=1"). Use the same
                 // quote-aware scanner before committing to a text boundary.
                 while ((match = pattern.exec(src))) {
+                    if (match[3] && !this.continuesAttributes && !protectedName.test(match[3].slice(1).toLowerCase())) {
+                        continue;
+                    }
                     if (inline && match[0][0] !== '<') {
                         inline.pos = match.index;
                         inline.md.inline.skipToken(inline);
@@ -661,7 +704,9 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 continue;
             }
             tokens.push(token);
-            if (context.protected && token.type === 'math_block') {
+            if (context.protected && token.type === 'fence') {
+                protectedFences.add(token);
+            } else if (context.protected && token.type === 'math_block') {
                 const source = blockSource.get(token);
                 if (source !== undefined) {
                     token.content = source;
@@ -701,6 +746,9 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
 
     function appendHtml(token: Token) {
         const src = token.content;
+        const following = state.tokens[next];
+        const continuation = following?.type === 'paragraph_open' ? state.tokens[next + 1] : following;
+        context.continuesAttributes = continuation?.type === 'inline' && attributeContinuation.test(continuation.content);
         candidates.lastIndex = 0;
         if (!enabled || !candidates.test(src)) {
             context.scan(src);

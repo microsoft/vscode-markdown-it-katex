@@ -382,6 +382,32 @@ tape('Markdown math decodes entities across blank lines independently of raw HTM
 	t.end();
 });
 
+tape('implicit end tags restore the enclosing HTML context, then ordinary Markdown', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<section><ul><li>one<li>two</ul>\n\n$a &lt; b$\n\n</section>';
+		t.deepEqual(math(md, `${source}\n\n$\\text{\\&lt;}$\n\n$$a &lt; b$$`), [
+			['math_inline', 'a < b'], ['math_inline', '\\text{\\&lt;}'], ['math_block', 'a &lt; b']
+		]);
+		t.deepEqual(math(md, '<div><div><p>text</div></aside>\n\n$a &lt; b$\n\n</div>\n\n$x &lt; y$'), [
+			['math_inline', 'a < b'], ['math_inline', 'x &lt; y']
+		]);
+	}
+	t.end();
+});
+
+tape('plaintext consumes the remaining input, including apparent end tags', t => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableFencedBlocks: true, enableBareBlocks: true });
+		const source = '$before$\n\n<div><PlAiNtExT>$x$</plaintext> $y$</div>\n\n$z$\n\n$$w$$\n\n```math\nq\n```\n\n\\begin{equation}r\\end{equation}';
+		t.deepEqual(math(md, source), [['math_inline', 'before']]);
+		t.equal(md.render(source).match(/class="katex"/g)?.length, 1);
+		t.deepEqual(math(md, '`<plaintext>` and $z$'), [['math_inline', 'z']]);
+		t.deepEqual(math(md, '<div><svg><plaintext/></svg></div>\n\n$z$'), [['math_inline', 'z']]);
+	}
+	t.end();
+});
+
 tape('comments split by Markdown blocks end before subsequent math and headings', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
@@ -566,9 +592,10 @@ tape('HTML boundaries still separate math and protect literal text around inequa
 tape('comparisons at the end of an HTML block leave the next paragraph intact', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	const paragraph = '**Bold** and $z$';
-	for (const comparison of ['x<y', 'x<y in this case', 'a<b and n=1']) {
+	for (const comparison of ['x<y', 'x <y', 'x<y in this case', 'a<b and n=1', 'a <b and n=1']) {
 		const block = `<details>\nShow if ${comparison}`;
 		t.equal(md.render(`${block}\n\n${paragraph}`), `${block}\n${md.render(paragraph)}`);
+		t.deepEqual(math(md, `${block}\n\nn=1 and $z$`), [['math_inline', 'z']]);
 	}
 	const split = `<div hidden\n\ntitle="a > $x$"> ${paragraph}</div>`;
 	t.deepEqual(math(md, split), [['math_inline', 'z']]);
@@ -605,9 +632,11 @@ tape('raw dotted element names and boolean attributes keep math out of opening t
 tape('nested protected tags can split across blank lines', t => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);
-		for (const attrs of ['', ' @once', ' [disabled]']) {
-			const source = `<div>\n<code${attrs}\n\nclass="sample">$x$</code></div>`;
-			t.deepEqual(math(md, source), [], source);
+		for (const attrs of ['', ' @once', ' [disabled]', '\n  hidden']) {
+			for (const prefix of ['', '\n', 'text ']) {
+				const source = `<div>${prefix}<code${attrs}\n\nclass="sample">$x$</code></div>`;
+				t.deepEqual(math(md, source), [], source);
+			}
 		}
 		for (const tag of ['code', 'pre', 'script', 'style', 'textarea']) {
 			const nested = `<div>\n  <${tag}\n\ntitle="> $attr$">$x$</${tag}></div>`;

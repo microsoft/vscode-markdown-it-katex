@@ -41,14 +41,16 @@ with a compiled checkout of `main` as well, run:
 node test/angles.js path/to/main/dist/index.js
 ```
 
-The offline corpus in `npm test` checks that math leaves SVG, MathML, HTML
-attributes, image descriptions and programming examples intact. To also
-generate controls from the CommonMark examples and local checkouts of
+The offline corpus in `npm test` uses parse5's tokenizer modes and HTML trees
+to test text-only elements and omitted end tags independently of the plugin.
+It varies blank lines inside tags and checks that later formulas use the right
+entity decoding. To also generate controls from the CommonMark examples and
+local checkouts of
 [html5lib-tests](https://github.com/html5lib/html5lib-tests/tree/c5495c539ca8a79c3c5107f5f14010bcff9a35d5)
 and the [jQuery API](https://github.com/jquery/api.jquery.com/tree/8280e688ed72d47409419aef35048cd733e0c8e9), run:
 
 ```bash
-node test/corpus.js spec.json path/to/html5lib-tests/tokenizer path/to/api.jquery.com/entries
+node test/corpus.mjs spec.json path/to/html5lib-tests/tokenizer path/to/api.jquery.com/entries
 ```
 
 ## Usage
@@ -189,8 +191,10 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 Math delimiters must pair within the same text segment. For example,
 `<div title="$x$">$y$</div>` renders only `y` as math. Formulas stay literal
 in attributes, comments, SVG and MathML subtrees, `code`, `pre` and text-only
-elements such as `script`, `style`, `title` and `textarea`. Image descriptions
-retain formula text instead of inserting typeset HTML in the `alt` attribute.
+elements such as `script`, `style`, `title`, `textarea` and `noscript`.
+The obsolete `<plaintext>` element makes the rest of the input literal, even
+after `</plaintext>`. Image descriptions retain formula text instead of
+inserting typeset HTML in the `alt` attribute.
 Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
