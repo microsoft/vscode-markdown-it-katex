@@ -21,37 +21,28 @@ The repository configuration enforces these minimum tool versions, a seven-day
 minimum package release age, and explicit approval for dependency lifecycle
 scripts.
 
-To check Markdown compatibility, run the following after compilation with a
-local copy of the [CommonMark examples](https://spec.commonmark.org/0.31.2/spec.json)
-and the [markdown-it fixtures](https://github.com/markdown-it/markdown-it/tree/14.0.0/test/fixtures/markdown-it):
+`npm test` type-checks the tests and import declarations, then runs the TypeScript
+tests directly with Node. It works offline after installation. Rendering tests
+compare the plugin's wrappers and TeX with the installed KaTeX rather than
+storing snapshots of KaTeX's internal markup.
 
-```bash
-node test/compatibility.js spec.json path/to/markdown-it/test/fixtures/markdown-it
-```
+The angle tests vary spacing at each token boundary and compare formulas with
+HTML-disabled parsing and genuine tags with plain markdown-it. The corpus uses
+parse5's tokenizer modes and HTML trees to test text-only elements, escaped
+script data, split tags and end tags implied by a sibling or ancestor.
+A trailing formula checks that entity decoding resumes in the correct context.
 
-This compares the installed markdown-it renderer with the plugin in its default
-configuration and with both raw HTML math options enabled.
+[CI](.github/workflows/npm.yml) runs on pushes and pull requests. It tests both
+the locked markdown-it version and VS Code's version (14.3.3), with two additional
+checks. Set either environment variable before `npm test` to repeat that check locally:
 
-`npm test` also generates TeX angles with independent spacing at each token
-boundary. It checks the formula and display mode against HTML-disabled parsing
-and genuine HTML tags against plain markdown-it. To compare the dollar forms
-with a compiled checkout of `main` as well, run:
-
-```bash
-node test/angles.js path/to/main/dist/index.js
-```
-
-The offline corpus in `npm test` uses parse5's tokenizer modes and HTML trees
-to test text-only elements and omitted end tags independently of the plugin.
-It varies blank lines inside tags and checks that later formulas use the right
-entity decoding. To also generate controls from the CommonMark examples and
-local checkouts of
-[html5lib-tests](https://github.com/html5lib/html5lib-tests/tree/c5495c539ca8a79c3c5107f5f14010bcff9a35d5)
-and the [jQuery API](https://github.com/jquery/api.jquery.com/tree/8280e688ed72d47409419aef35048cd733e0c8e9), run:
-
-```bash
-node test/corpus.mjs spec.json path/to/html5lib-tests/tokenizer path/to/api.jquery.com/entries
-```
+- `KATEX_TEST_BASELINE`: path to `dist/index.js` in a compiled checkout of
+  `main` for comparisons of dollar-delimited angles.
+- `KATEX_TEST_FIXTURES`: directory containing CommonMark's `spec.json`, the
+  `markdown-it` fixture directory, html5lib's `tokenizer` and the jQuery API's
+  `entries`. Tests compare unmodified Markdown examples with stock markdown-it
+  in default and HTML math modes, then insert math into upstream examples
+  where it should remain literal. Use the versions pinned in the workflow.
 
 ## Usage
 
@@ -189,7 +180,9 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 ```
 
 Math delimiters must pair within the same text segment. For example,
-`<div title="$x$">$y$</div>` renders only `y` as math. Formulas stay literal
+`<div title="$x$">$y$</div>` renders only `y` as math. In
+`Before $$a<br>b$$ then $$z$$`, the line break splits the first expression
+and only `z` renders as math. Formulas stay literal
 in attributes, comments, SVG and MathML subtrees, `code`, `pre` and text-only
 elements such as `script`, `style`, `title`, `textarea` and `noscript`.
 The obsolete `<plaintext>` element makes the rest of the input literal, even

@@ -7,13 +7,13 @@
 - Changed displays embedded in paragraphs or HTML to use `span.katex-block` instead of nesting paragraphs.
 - Kept common jQuery calls and shell parameters such as `echo $1 $#` literal while recognizing complete formulas such as `$("x")$` and `$.x$`.
 - Preserved math source in image descriptions and kept math delimiters in SVG, MathML and text-only HTML elements literal.
-- Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags.
+- Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags or consuming later displays.
 - Distinguished comparisons and angle-bracket expressions such as `$a<b >c$`, `$<x >^2$`, `$a<bc>d$` and `$<a_n>$` from HTML tags, including inside formatted link labels and next to reference images.
 - Decoded character references in HTML formulas, including Markdown math separated from enclosing tags by blank lines.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
 - Protected dollar signs in HTML attributes, including mixed boolean and assigned attributes, custom elements and inline tags following a literal dollar sign.
-- Protected nested tags split by blank lines, `noscript` content and everything after `<plaintext>`, including fenced math.
-- Fixed HTML entity decoding leaking into later Markdown formulas when elements such as `li` omit their end tags.
+- Protected nested tags split by blank lines, double-escaped script data, `noscript` content and everything after `<plaintext>`, including fenced math.
+- Fixed HTML entity decoding leaking into later Markdown formulas when elements such as `p` or `li` omit their end tags.
 - Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown, including when a closing tag spans two lines. Resumed math after a blockquote or list item closes a `pre` element.
 - Preserved the source map of each raw HTML block containing math so preview markers no longer split paragraphs.
 - Updated KaTeX to 0.19.1. Consumers must use the matching KaTeX 0.19.1 stylesheet because generated CSS class names changed.

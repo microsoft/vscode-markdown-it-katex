@@ -1,0 +1,619 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See LICENSE in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import mdIt from 'markdown-it';
+import mdk, { type MarkdownKatexOptions } from '@vscode/markdown-it-katex';
+
+const htmlOptions = { enableMathBlockInHtml: true, enableMathInlineInHtml: true, enableLatexDelimiters: true };
+const contexts = [(text: string) => text, (text: string) => `<div>${text}</div>`];
+
+function math(md: mdIt, source: string) {
+	return md.parse(source, {}).flatMap(t => t.children ?? t)
+		.filter(t => t.type === 'math_inline' || t.type === 'math_block' || t.type === 'math_inline_block' || t.type === 'math_inline_bare_block')
+		.map(t => [t.type, t.content.trim()]);
+}
+
+test('display math respects the first unescaped closing pair on the opening line', () => {
+	const md = mdIt().use(mdk);
+	const tokens = md.parse('$$x$$ trailing text\n\n$$y$$', {});
+	assert.deepEqual(tokens.map(t => t.type), ['paragraph_open', 'inline', 'paragraph_close', 'math_block']);
+	assert.deepEqual(tokens[1].children?.map(t => t.content), ['x', ' trailing text']);
+	assert.equal(tokens[3].content.trim(), 'y');
+	assert.deepEqual(md.parse('$$x$$  \t\n\n$$y$$', {}).map(t => t.map), [[0, 1], [2, 3]]);
+	assert.deepEqual(math(md, '$$\\verb|\\$$| + 1\n+ 2\n$$'), [['math_block', '\\verb|\\$$| + 1\n+ 2']]);
+	assert.deepEqual(math(md, '$$x$$\n\n$$\ny\n+ z$$ {#eq-1}'), [['math_block', 'x'], ['math_block', 'y\n+ z']]);
+	assert.deepEqual(math(md, '$$\n5\\$$$\n\nAfter **text**\n\n$$y$$'), [['math_block', '5\\$'], ['math_block', 'y']]);
+	assert.deepEqual(math(md, 'Cost $$5\\$$$ today'), [['math_inline_block', '5\\$']]);
+	assert.match(md.render('$$x$$ trailing text'), /^<p><span class="katex-block">.*<\/span> trailing text<\/p>/);
+});
+
+test('displays immediately after list prose stay in their item', () => {
+	const md = mdIt().use(mdk);
+	for (const display of ['$$x$$', '$$\n- x\n+ y\n$$', '$$\n   x\n   $$', '$$x$$\n$$y$$']) {
+		const tokens = md.parse(`1. first\n${display}\n\n1. second`, {});
+		assert.equal(tokens.filter(t => t.type === 'ordered_list_open').length, 1, display);
+		assert.equal(tokens.filter(t => t.type === 'list_item_open').length, 2);
+		assert.equal(tokens.find(t => t.type === 'math_block')?.level, 2);
+	}
+	assert.equal(md.parse('- outer\n  - inner\n  $$x$$\n  - next\n- end', {}).find(t => t.type === 'math_block')?.level, 4);
+	assert.equal(md.parse('1. first\n\n$$x$$\n\n2. second', {}).find(t => t.type === 'math_block')?.level, 0);
+	assert.deepEqual(math(md, 'Text\n$$\nx\n\n+ y\n$$'), [['math_block', 'x\n\n+ y']]);
+	assert.deepEqual(math(md, '1. item\n   $$\n   x\n$$\n2. next\n\nafter'), [['math_block', 'x']]);
+	assert.deepEqual(math(md, '> $$\n> x\n$$\n\nafter'), [['math_block', 'x']]);
+	assert.match(md.render('- $$\n  x\n\n# heading'), /<h1>heading<\/h1>/);
+	assert.match(md.render('- a\n$$x$$\n      $$literal$$\n- b'), /<pre><code>\$\$literal\$\$/);
+});
+
+test('lazy blockquote continuations keep the display in the quote and following prose outside', () => {
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	const expected = md.render('> $$x$$\n\nafter');
+	for (const display of ['> $$\nx\n$$', '> $$\nx\n> $$', '> \\[\nx\n> \\]']) {
+		assert.equal(md.render(`${display}\n\nafter`), expected, display);
+	}
+});
+
+test('programming dollars stay literal without breaking valid math', () => {
+	const md = mdIt().use(mdk);
+	const table = '| Example |\n| --- |\n| $.getJSON, $.ajax |\n| $("#a") / $("#b") |\n| $( "#a" ) / $( "#b" ) |';
+	assert.equal(md.render(table), mdIt().render(table));
+	assert.deepEqual(math(md, 'echo $#; echo $#'), []);
+	assert.deepEqual(math(md, '$#first, $#second; $(x+1)$, $.5$, $ x $'), [
+		['math_inline', '(x+1)'], ['math_inline', '.5'], ['math_inline', 'x']
+	]);
+	for (const expr of ['("x")', "('x')", '("a","b")', '("a") + b', '.x', '.x^2', '(x)', '.5']) {
+		const source = `$${expr}$ and $(y)$`;
+		assert.deepEqual(math(md, source), [['math_inline', expr], ['math_inline', '(y)']], source);
+	}
+	for (const source of ['$x$.foo', '$x$#section', '$x$("note")']) {
+		assert.deepEqual(math(md, source), [['math_inline', 'x']], source);
+	}
+});
+
+test('foreign content stays literal across block and inline boundaries', () => {
+	for (const options of [{}, { enableMathBlockInHtml: true, enableMathInlineInHtml: true }]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const source of [
+			'<svg><text>$x$</text><rect/></svg> $z$',
+			'<svg>\n\n$$x$$\n\n</svg>\n\n$z$',
+			'<div><math>\n\n$$\nliteral\n\n</math></div>\n\n$z$',
+			'<svg><title/><text>$x$</text></svg> $z$',
+			'<svg/><math/> $z$',
+		]) {
+			assert.deepEqual(math(md, source), [['math_inline', 'z']], source);
+		}
+	}
+});
+
+test('LaTeX delimiters are opt-in and reuse the existing renderers', () => {
+	const plain = mdIt().use(mdk);
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	const inline = String.raw`The result is \(x^2\), then \[y\].`;
+	assert.equal(plain.render(inline), mdIt().render(inline));
+	assert.equal(md.render(inline), plain.render('The result is $x^2$, then $$y$$.'));
+	assert.equal(md.render('\\[\nx\n+ y\n\\]'), plain.render('$$\nx\n+ y\n$$'));
+	assert.equal(md.render('1. text\n\\[x\\]\n2. more'), plain.render('1. text\n$$x$$\n2. more'));
+	const aligned = '\\begin{aligned}\na &= 1 \\\\[4pt]\n- b &= 2\n\\end{aligned}';
+	assert.equal(md.render(`\\[\n${aligned}\n\\]`), plain.render(`$$\n${aligned}\n$$`));
+	for (const text of [String.raw`\\(x\\)`, String.raw`\( \)`, '\\[x', '\\(x', '`\\(x\\)`', '```\n\\[x\\]\n```']) {
+		assert.equal(md.render(text), mdIt().render(text), text);
+	}
+	assert.deepEqual(math(md, String.raw`\(x\\)y\) then \(z\)`), [['math_inline', 'x\\\\)y'], ['math_inline', 'z']]);
+});
+
+test('inline formatting permits math without consuming markup or code', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const input = 'Mean <font color="#f48fb1"> $x_k = m(u_k)$ nonlinear </font>';
+		assert.deepEqual(math(md, input), [['math_inline', 'x_k = m(u_k)']]);
+		assert.deepEqual(math(md, '- ' + input), [['math_inline', 'x_k = m(u_k)']]);
+		assert.deepEqual(math(md, '<span>$x</span> and $y$'), [['math_inline', 'y']]);
+		assert.deepEqual(math(md, '<code><em>$x$</em> $$y$$ \\(z\\)</code> `${a}`'), []);
+		assert.deepEqual(math(md, '`<code>` <span>$a<b$</span>'), [['math_inline', 'a<b']]);
+		for (const formula of ['P(X<a | Y>b)', 'x<y \\implies z>0', '<x>', 'a<b>c', '0<X>1', 'a<b> c', 'a<b>-c', 'a<b> - c']) {
+			assert.deepEqual(math(md, `$${formula}$`), [['math_inline', formula]]);
+		}
+		assert.deepEqual(math(md, '<b>$a<b>c$</b> then $w$'), [['math_inline', 'a<b>c'], ['math_inline', 'w']]);
+		for (const text of ['$x<b>bold</b>y$', '$x<br>y$', '$x<i title="t">y$', '$a<b>c$</b>']) {
+			assert.deepEqual(math(md, text), [], text);
+		}
+	}
+});
+
+test('compact comparisons respect the enclosing formatting tag, not the last less-than sign', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of contexts) {
+		for (const [formula, type] of [
+			['$a<b>c$', 'math_inline'], ['$$a<b>c$$', 'math_inline_block'],
+			['\\(a<b>c\\)', 'math_inline'], ['\\[a<b>c\\]', 'math_inline_block']
+		]) {
+			const source = wrap(`<b><i>note</i> ${formula}</b>`);
+			assert.deepEqual(math(md, source), [[type, 'a<b>c']], source);
+		}
+		assert.deepEqual(math(md, wrap('<b>$x<y$ and $a<b>c$</b>')), [['math_inline', 'x<y'], ['math_inline', 'a<b>c']]);
+		assert.deepEqual(math(md, wrap('<b>done</b> $a<b>c$</b> then $w$')), [['math_inline', 'w']]);
+	}
+	assert.deepEqual(math(md, '`<b>` $a<b>c$</b>'), []);
+});
+
+test('compact comparisons only yield to matching HTML tags', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of contexts) {
+		for (const formula of ['a<b> c', 'a<b>-c']) {
+			assert.deepEqual(math(md, wrap(`Before $$${formula}$$ after`)), [['math_inline_block', formula]]);
+			assert.deepEqual(math(md, wrap(`$${formula}$<i>note</i></b>`)), []);
+		}
+		for (const tail of ['<i>note</i></b>', '<!-- note --></B>', '<b>nested</b></b>']) {
+			const source = wrap(`$a<b>c$${tail} then $x$`);
+			assert.deepEqual(math(md, source), [['math_inline', 'x']], source);
+		}
+		for (const tail of ['<b>note</b>', '<!-- </b> -->', '<i title="</b>">note</i>']) {
+			const source = wrap(`$a<b>c$${tail}`);
+			assert.deepEqual(math(md, source), [['math_inline', 'a<b>c']], source);
+		}
+		assert.deepEqual(math(md, wrap('<b>$a<b>c$<i>note</i></b>')), [['math_inline', 'a<b>c']]);
+		assert.deepEqual(math(md, wrap('$$a<b>c$$<i>note</i></b>')), []);
+		assert.deepEqual(math(md, wrap('$a<b>c$ and $d<i>e$<em>note</em></i> then $f<b>g$')), [['math_inline', 'a<b>c'], ['math_inline', 'f<b>g']]);
+	}
+	for (const tail of ['`</b>`', '\\</b>']) {
+		assert.deepEqual(math(md, `$a<b>c$ ${tail}`), [['math_inline', 'a<b>c']]);
+	}
+});
+
+test('HTML tag pairing skips link metadata but sees markup in labels', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const link of ['[link](</b>)', '[link](url "</b>")', '![alt](</b>)', '[`x]`](url "</b>")', '[![alt](</b>)](url)']) {
+		assert.deepEqual(math(md, `$a<b>c$ ${link}`), [['math_inline', 'a<b>c']], link);
+	}
+	assert.deepEqual(math(md, '[$a<b>c$](</b>)'), [['math_inline', 'a<b>c']]);
+	assert.deepEqual(math(md, '$a<b>c$ [<i>note</i></b>](url)'), []);
+	assert.deepEqual(math(md, '$a<b>c$ [link](</b>'), []);
+	assert.deepEqual(math(md, '<div>$a<b>c$ [link](</b>)</div>'), []);
+	const shortcut = '$a<b>c$ ![</b>]';
+	assert.deepEqual(math(md, shortcut), []);
+	assert.equal(md.render(`${shortcut}\n\n[</b>]: image.png`), md.render('$a<b>c$ ![</b>](image.png)'));
+	assert.deepEqual(math(md, '$a<b>c$ [</b>]\n\n[</b>]: url'), []);
+	assert.deepEqual(md.parse('$a<b>c$</b>', undefined), mdIt({ html: true }).parse('$a<b>c$</b>', undefined));
+	assert.match(md.render('$$a<b>c</b>[d$$ note](u) and $$e$$'), /<a href="u">d\$\$ note<\/a> and <span class="katex-block">/);
+	for (const hidden of ['[link](url "$$")', '`$$`', '``$$``']) {
+		const src = `$a<xy>b$ ${hidden} $$c<b>d$$</b></xy>`;
+		assert.equal(md.render(src), mdIt({ html: true }).render(src), hidden);
+	}
+});
+
+test('multi-character angles yield to real markup', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of [(s: string) => `Before ${s}`, (s: string) => `<div>${s}</div>`]) {
+		for (const tag of ['<br>', '<code>', '<img>', '<span>', '<em>', '<basefont>', '<selectedcontent>', '<custom-tag>', '<xy title="x">']) {
+			assert.deepEqual(math(md, wrap(`$a${tag}b$`)), [], tag);
+		}
+		assert.deepEqual(math(md, wrap('$a<AbC>b$<i>note</i></aBc>')), []);
+		assert.deepEqual(math(md, wrap('$a<bc>d$</bcdef>')), [['math_inline', 'a<bc>d']]);
+		assert.deepEqual(math(md, wrap('$a<xy>b$ and $c<xy>d$</xy>')), [['math_inline', 'a<xy>b']]);
+		assert.deepEqual(math(md, wrap('$a<xy>b<br>c$ then $d<xy>e$</xy>')), [['math_inline', 'd<xy>e']]);
+	}
+});
+
+test('subscripted angles are TeX, not HTML', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of contexts) {
+		assert.deepEqual(math(md, wrap('$<a_n>$, $<E_k>$ and $<x_1>$')), [
+			['math_inline', '<a_n>'], ['math_inline', '<E_k>'], ['math_inline', '<x_1>']
+		]);
+		assert.deepEqual(math(md, wrap('Before $$x<y_1>z$$ after')), [['math_inline_block', 'x<y_1>z']]);
+		assert.deepEqual(math(md, wrap('$x<custom-tag data_count="1">y$')), []);
+	}
+});
+
+test('single-letter angles in formulas yield to genuine HTML pairs', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of contexts) {
+		for (const formula of ['a <b> c', 'a<b>+c', '<x>^2', 'a^{<t>}', '<x>_i', '<x>+<y>']) {
+			const source = wrap(`$${formula}$`);
+			assert.deepEqual(math(md, source), [['math_inline', formula]], source);
+		}
+		assert.deepEqual(math(md, wrap('Before $$<x>^2$$ and \\(a^{<t>}\\)')), [['math_inline_block', '<x>^2'], ['math_inline', 'a^{<t>}']]);
+		assert.deepEqual(math(md, wrap('$a <b> c$<i>note</i></b> and $<x>^2$</x>')), []);
+		assert.deepEqual(math(md, wrap('<b>$a <b> c$</b> then $a<b>+c$</b>')), [['math_inline', 'a <b> c']]);
+	}
+});
+
+test('rejected and disabled formulas keep their opening tags for later math', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const wrap of contexts) {
+		for (const prefix of [
+			'$$a<br>', '$$a<br> ', '$$a</span> and ', '$$ a<br>b $$ then ',
+			'$$a<code>$$q$$</code>b$$ then ', '$$a<i title="$$q$$">b</i>c$$ then '
+		]) {
+			const source = wrap(`Before ${prefix}$$z$$`);
+			assert.deepEqual(math(md, source), [['math_inline_block', 'z']], source);
+		}
+		for (const source of ['Before $$a<br>$$ z $$', 'Before $$ a<br>b $$ then $$ z $$']) {
+			assert.deepEqual(math(md, wrap(source)), [['math_inline_block', 'z']], source);
+		}
+		for (const boundary of ['<br>', '<!-- note -->', '<code>x</code>']) {
+			const source = wrap(`$a<b>c${boundary}d$ and $e<b>f$</b>`);
+			assert.deepEqual(math(md, source), [['math_inline', 'e<b>f']], source);
+		}
+		assert.deepEqual(math(md, wrap('$x<b>y$ then $a<b>c<br>d$ and $e<b>f$</b>')), [['math_inline', 'x<b>y'], ['math_inline', 'e<b>f']]);
+		assert.deepEqual(math(md, wrap('$a<b>c<i>d$</i> and $e<b>f$</b>')), [['math_inline', 'e<b>f']]);
+		assert.deepEqual(math(md, wrap('Before $$a<b>c<br>d$$ and $$e<b>f$$</b>')), [['math_inline_block', 'e<b>f']]);
+	}
+	assert.deepEqual(math(md, '<p>$$a<br>b$$</p><p>$$ z $$, and $$w$$</p>'), [
+		['math_inline_block', 'z'], ['math_inline_block', 'w']
+	]);
+	assert.deepEqual(math(md, '<div>$a<b>c<br>d$\n\n$e<b>f$</b>\n\n</div>'), [['math_inline', 'e<b>f']]);
+	const inline = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
+	assert.deepEqual(math(inline, '<div>$$a<b>c$$ and $e<b>f$</b></div>\n'.repeat(2)), [['math_inline', 'e<b>f'], ['math_inline', 'e<b>f']]);
+	const display = mdIt({ html: true }).use(mdk, { enableMathBlockInHtml: true });
+	assert.deepEqual(math(display, '<div>$a<b>c$ and $$e<b>f$$</b></div>'), [['math_inline_block', 'e<b>f']]);
+});
+
+test('compact comparisons respect enclosing tags across blank lines', () => {
+	for (const options of [{}, { enableMathInlineInHtml: true }, { enableMathBlockInHtml: true }, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<div><b>\n\n$a<b>c$<i>note</i></b>\n\n</div>';
+		assert.deepEqual(math(md, source), [['math_inline', 'a<b>c']]);
+		assert.deepEqual(math(md, `${source}\n\n<!-- note -->`), [['math_inline', 'a<b>c']]);
+		assert.deepEqual(math(md, 'Before <b>\n\n$a<b>c$<i>note</i></b> after'), [['math_inline', 'a<b>c']]);
+		assert.deepEqual(math(md, 'Before <b>\n\n$a<b> -c$<i>note</i></b> after'), [['math_inline', 'a<b> -c']]);
+		assert.deepEqual(math(md, 'Before <B class="bold">\n\n$$a<b>c$$</B> after'), [['math_inline_block', 'a<b>c']]);
+		assert.deepEqual(math(md, 'Before <b>done</b>\n\n$a<b>c$<i>note</i></b> after'), []);
+	}
+	const md = mdIt({ html: true }).use(mdk, { enableLatexDelimiters: true });
+	assert.deepEqual(math(md, 'Before <i>\n\n\\(x<y>z\\) and \\(a<i>c\\)</i> after'), [['math_inline', 'x<y>z'], ['math_inline', 'a<i>c']]);
+	const raw = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const text of ['Some<b> bold text', 'Some<b>-text']) {
+		assert.deepEqual(math(raw, `<div>${text}\n\n$a<b>c$</b>\n\n</div>`), [['math_inline', 'a<b>c']]);
+		assert.deepEqual(math(raw, `<div>$x$ ${text} $y$\n\n$a<b> -c$</b>\n\n</div>`), [
+			['math_inline', 'x'], ['math_inline', 'y'], ['math_inline', 'a<b> -c']
+		]);
+	}
+});
+
+test('HTML math decodes character references once without unescaping TeX', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const inline = String.raw`\{a\} &lt; b \text{A \& B}`;
+	const display = String.raw`\begin{aligned}a&amp;=b\\c&amp;=d\end{aligned}`;
+	const source = `<div>$${inline}$ and $$${display}$$</div>`;
+	const expected = String.raw`$\{a\} < b \text{A \& B}$ and $$\begin{aligned}a&=b\\c&=d\end{aligned}$$`;
+	assert.equal(md.render(source), `<div>${md.renderInline(expected)}</div>`);
+	assert.deepEqual(math(md, '<p>\\(a &#60; b\\) and \\[c &#x3E; d\\]</p>'), [['math_inline', 'a < b'], ['math_inline_block', 'c > d']]);
+	assert.deepEqual(math(md, '<div>$a &amp;lt; b$</div>'), [['math_inline', 'a &lt; b']]);
+	assert.deepEqual(math(md, 'Mean <span>$a &lt; b$</span> then $a &lt; b$'), [['math_inline', 'a < b'], ['math_inline', 'a &lt; b']]);
+	assert.deepEqual(math(md, '<div>\n\n$$\na &lt; b\n$$\n\n</div>'), [['math_block', 'a < b']]);
+});
+
+test('Markdown math decodes entities across blank lines independently of raw HTML math options', () => {
+	for (const options of [{}, { enableMathInlineInHtml: true }, { enableMathBlockInHtml: true }, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const [formula, type] of [['$a &lt; b$', 'math_inline'], ['$$\na &#60; b\n$$', 'math_block']]) {
+			const source = `<div>\n\n${formula}\n\n</div>`;
+			assert.deepEqual(math(md, source), [[type, 'a < b']]);
+			assert.deepEqual(math(md, `${source}\n\n<!-- note -->`), [[type, 'a < b']]);
+		}
+	}
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	assert.deepEqual(math(md, 'Before <span>\n\n\\(a &lt; b\\)\n\n</span> after'), [['math_inline', 'a < b']]);
+	assert.deepEqual(math(md, '<div>\n\n$a &lt; b$\n\n</div>\n\n$x &lt; y$'), [['math_inline', 'a < b'], ['math_inline', 'x &lt; y']]);
+});
+
+test('implicit end tags restore the enclosing HTML context, then ordinary Markdown', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<section><ul><li>one<li>two</ul>\n\n$a &lt; b$\n\n</section>';
+		assert.deepEqual(math(md, `${source}\n\n$\\text{\\&lt;}$\n\n$$a &lt; b$$`), [
+			['math_inline', 'a < b'], ['math_inline', '\\text{\\&lt;}'], ['math_block', 'a &lt; b']
+		]);
+		assert.deepEqual(math(md, '<div><div><p>text</div></aside>\n\n$a &lt; b$\n\n</div>\n\n$x &lt; y$'), [
+			['math_inline', 'a < b'], ['math_inline', 'x &lt; y']
+		]);
+		assert.deepEqual(math(md, '<p>one<p>two</p>\n\n$\\text{\\&lt;}$\n\n$$a &lt; b$$'), [
+			['math_inline', '\\text{\\&lt;}'], ['math_block', 'a &lt; b']
+		]);
+		assert.deepEqual(math(md, 'Before <p><button><div>text</div></button>$a &lt; b$</p> $x &lt; y$'), [
+			['math_inline', 'a < b'], ['math_inline', 'x &lt; y']
+		]);
+	}
+});
+
+test('plaintext consumes the remaining input, including apparent end tags', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableFencedBlocks: true, enableBareBlocks: true });
+		const source = '$before$\n\n<div><PlAiNtExT>$x$</plaintext> $y$</div>\n\n$z$\n\n$$w$$\n\n```math\nq\n```\n\n\\begin{equation}r\\end{equation}';
+		assert.deepEqual(math(md, source), [['math_inline', 'before']]);
+		assert.equal(md.render(source).match(/class="katex"/g)?.length, 1);
+		assert.deepEqual(math(md, '`<plaintext>` and $z$'), [['math_inline', 'z']]);
+		assert.deepEqual(math(md, '<div><svg><plaintext/></svg></div>\n\n$z$'), [['math_inline', 'z']]);
+	}
+});
+
+test('comments split by Markdown blocks end before subsequent math and headings', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
+		for (const body of ['$x$', '$$', '\\begin{equation}']) {
+			const source = `<div>\n<!-- comment\n\n${body}\n\n-->\n\n</div>\n\n# After\n\n$y$`;
+			assert.deepEqual(math(md, source), [['math_inline', 'y']], body);
+			assert.match(md.render(source), /-->[\s\S]*<\/div>\n<h1>After<\/h1>/);
+		}
+		const sameLine = '<div>\n<!--\n\n$x$ --> **after** $y$\n\n</div>';
+		assert.match(md.render(sameLine), /\$x\$ --> <strong>after<\/strong> <span class="katex">/);
+		const alternate = '<div>\n<!-- comment\n\n$$\n\n--!>\n\n</div>\n\n# After\n\n$y$';
+		assert.match(md.render(alternate), /--!>[\s\S]*<h1>After<\/h1>\s*<p><span class="katex">/);
+		assert.deepEqual(math(md, '<!--\n\n$x$\n\n-->\n\n$y$'), [['math_inline', 'y']]);
+		assert.deepEqual(math(md, '`<!--` $x$ `-->` and $y$'), [['math_inline', 'x'], ['math_inline', 'y']]);
+	}
+});
+
+test('protected content retains Markdown escapes, entities and HTML boundaries', () => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const text of ['before <code>$a &amp; b$</code>', '<code>$a \\* b$</code>', '<code>\\(x\\)</code>', '<code>$a*b$ c*</code>']) {
+			assert.equal(md.render(text), plain.render(text));
+		}
+		assert.deepEqual(math(md, '$x$ <code>$a*b$ c*</code> $y$'), [['math_inline', 'x'], ['math_inline', 'y']]);
+		for (const separator of ['\n', '\n\n']) {
+			const displays = `<div><code>\n\n$$x$$${separator}$$y$$\n\n</code></div>`;
+			assert.ok(md.render(displays).includes('$$x$$' + separator + '$$y$$'));
+		}
+		const quoted = '> <div><code>\n>\n> $$x$$\n>\n> </code></div>';
+		assert.match(md.render(quoted), /<code>\s*\$\$x\$\$/);
+		const closing = '<div><code>\n\n$$\nx\n$$ </code></div>\n\n$y$';
+		assert.match(md.render(closing), /\$\$ <\/code><\/div>/);
+		assert.deepEqual(math(md, closing), [['math_inline', 'y']]);
+	}
+});
+
+test('bare equations in code leave the closing tag and following math intact', () => {
+	const plain = mdIt({ html: true });
+	const md = mdIt({ html: true }).use(mdk, { enableBareBlocks: true });
+	const literal = '<code>literal\n\\begin{equation}\nx\n\\end{equation}</code>';
+	assert.equal(md.render(literal + '\n\n$y$'), plain.render(literal) + md.render('$y$'));
+});
+
+test('bare equations cannot consume Markdown past protected HTML', () => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
+		const source = '<code>\n\n\\begin{equation}\n</code>\n\n# After\n\n- item';
+		assert.equal(md.render(source + '\n\n$y$'), plain.render(source) + md.render('$y$'));
+		const split = '<div><pre>\n\n\\begin{equation}</pre></div>\n\n# After\n\n\\end{equation}';
+		assert.equal(md.render(split), plain.render(split));
+		const equation = '\\begin{equation}\n\\text{</code>}\n\\end{equation}';
+		assert.deepEqual(math(md, `<code>example</code>\n\n${equation}`), [['math_block', equation]]);
+	}
+});
+
+test('unmatched displays in protected HTML do not consume later Markdown blocks', () => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const source = '<div><code>\n\n$$\nliteral\n\n</code></div>\n\n# heading';
+		assert.equal(md.render(source), plain.render(source));
+		assert.equal(md.render(`${source}\n\n$$y$$`), plain.render(source) + md.render('$$y$$'));
+		assert.deepEqual(math(md, '<code>example</code> and `<code>`\n\n$$\n\\text{</code>}\n$$'), [['math_block', '\\text{</code>}']]);
+	}
+});
+
+test('protected closing tags can put the final angle on the next line', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
+		for (const [tag, opener] of [['code', '$$'], ['pre', '\\begin{equation}'], ['textarea', '$$']]) {
+			const source = `<div><${tag}>\n\n${opener}\nliteral\n\n</${tag}\n></div>\n\n# heading\n\n$y$`;
+			const html = md.render(source);
+			assert.ok(html.includes(`</${tag}\n></div>`), tag);
+			assert.match(html, /<h1>heading<\/h1>\s*<p><span class="katex">/);
+		}
+	}
+});
+
+test('silent paragraph probes leave protected displays in source order', () => {
+	const md = mdIt({ html: true }).use(mdk, { ...htmlOptions, enableBareBlocks: true });
+	const ordinary = '<div><code>\n\nordinary\n</code\n></div>\n\n# After';
+	assert.equal(md.render(ordinary), mdIt({ html: true }).render(ordinary));
+	for (const opener of ['$$', '\\[', '\\begin{equation}']) {
+		for (const separator of ['\n', '\n\n', '\n\nmore\n\n']) {
+			const src = `<div><code>\n\nprose\n${opener}\nliteral${separator}</code\n></div>\n\n# After\n\n$y$`;
+			const html = md.render(src);
+			assert.deepEqual(html.match(/prose|literal|<\/code\n>|<h1>After<\/h1>|class="katex"/g),
+				['prose', 'literal', '</code\n>', '<h1>After</h1>', 'class="katex"'], src);
+		}
+	}
+});
+
+test('Markdown container ends close local pre elements, not outer or raw text protection', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const text of ['> <pre>literal\n\n$x$', '- <pre>literal\n- $x$', '> > <pre>literal\n>\n> $x$']) {
+			assert.deepEqual(math(md, text), [['math_inline', 'x']], text);
+		}
+		assert.deepEqual(math(md, '> <pre>literal\n\n$$x$$'), [['math_block', 'x']]);
+		assert.deepEqual(math(md, '> <pre><code>literal\n\nbody</code> and $x$'), [['math_inline', 'x']]);
+		assert.deepEqual(math(md, '<div><pre>\n\n> literal\n\n$x$\n\n</pre></div>\n\n$y$'), [['math_inline', 'y']]);
+		for (const tag of ['code', 'textarea']) {
+			assert.deepEqual(math(md, `> <${tag}>literal\n\n$x$\n\n</${tag}>\n\n$y$`), [['math_inline', 'y']]);
+		}
+	}
+});
+
+test('protected HTML runs stateful inline plugins once per reference in document order', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		md.inline.ruler.before('link', 'number_reference', (state, silent) => {
+			if (!state.src.startsWith('[^1]', state.pos)) {
+				return false;
+			}
+			if (!silent) {
+				state.push('text', '', 0).content = `ref-${++state.env.references}`;
+			}
+			state.pos += 4;
+			return true;
+		});
+		const source = 'Run <code>make</code> for $x$.[^1]\n\n<div><code>\n\n$$[^1]$$\n\n$y$</code> [^1]';
+		const output = md.render(source, { references: 0 });
+		assert.deepEqual(output.match(/ref-\d+/g), ['ref-1', 'ref-2', 'ref-3']);
+		assert.match(output, /\$\$ref-2\$\$\n\n<p>\$y\$<\/code> ref-3/);
+	}
+});
+
+test('only quotes starting an HTML attribute value protect its contents', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const attribute of [`title=it's`, `data-"name=value`, `title=a="b`]) {
+		assert.deepEqual(math(md, `<div ${attribute}>literal</div>\n\n$x$`), [['math_inline', 'x']]);
+	}
+	assert.deepEqual(math(md, `<div title = 'a > $x$'> $y$</div>`), [['math_inline', 'y']]);
+	assert.deepEqual(math(md, `<div title=\n\n"a > $x$"> $y$</div>\n\n$z$`), [['math_inline', 'y'], ['math_inline', 'z']]);
+	assert.deepEqual(math(md, `<div>\n  <span 1 title=\n\n"a > $x$"> $y$</span></div>`), [['math_inline', 'y']]);
+});
+
+test('inequalities in raw HTML preserve the formula and following math', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const text = '$x<y + z$ and $w$';
+	assert.equal(md.render(`<p>${text}</p>`), `<p>${md.renderInline(text)}</p>`);
+	assert.deepEqual(math(md, '<div>$$x\n<code + z$$\n$w$</div>'), [['math_inline_block', 'x\n<code + z'], ['math_inline', 'w']]);
+	assert.deepEqual(math(md, '<div>$x<y + z$ if $n=1$ and $y>z$</div>'), [['math_inline', 'x<y + z'], ['math_inline', 'n=1'], ['math_inline', 'y>z']]);
+	for (const [open, close, type] of [
+		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
+		['\\(', '\\)', 'math_inline'], ['\\[', '\\]', 'math_inline_block']
+	]) {
+		for (const formula of ['x<y + z', 'a<b>c', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c', 'a<b and n=1', 'x\n<y + z', 'a<b \\land n=1 \\land y>z']) {
+			const source = `<div>${open}${formula}${close}<em>$w$</em></div>`;
+			assert.deepEqual(math(md, source), [[type, formula], ['math_inline', 'w']], source);
+		}
+	}
+});
+
+test('HTML boundaries still separate math and protect literal text around inequalities', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const boundary of ['<br/>', '<b>bold</b>', '<input disabled>', '<span hidden title="> $attr$">', '<!-- $comment$ -->']) {
+		assert.deepEqual(math(md, `<div>$x${boundary}y$ then $w$</div>`), [['math_inline', 'w']], boundary);
+	}
+	assert.deepEqual(math(md, '<div>$x<i>y$</i> then $w$</div>'), [['math_inline', 'w']]);
+	const code = '<div><code>$x<y + z$</code> $w$</div>';
+	assert.equal(md.render(code), `<div><code>$x<y + z$</code> ${md.renderInline('$w$')}</div>`);
+	const split = '<div>$x<y + z$\n\n# Heading\n\n$w$\n\n</div>';
+	assert.deepEqual(math(md, split), [['math_inline', 'x<y + z'], ['math_inline', 'w']]);
+	assert.match(md.render(split), /<h1>Heading<\/h1>/);
+});
+
+test('comparisons at the end of an HTML block leave the next paragraph intact', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const paragraph = '**Bold** and $z$';
+	for (const comparison of ['x<y', 'x <y', 'x<y in this case', 'a<b and n=1', 'a <b and n=1']) {
+		const block = `<details>\nShow if ${comparison}`;
+		assert.equal(md.render(`${block}\n\n${paragraph}`), `${block}\n${md.render(paragraph)}`);
+		assert.deepEqual(math(md, `${block}\n\nn=1 and $z$`), [['math_inline', 'z']]);
+	}
+	const split = `<div hidden\n\ntitle="a > $x$"> ${paragraph}</div>`;
+	assert.deepEqual(math(md, split), [['math_inline', 'z']]);
+	assert.match(md.render(split), /<strong>Bold<\/strong>/);
+});
+
+test('raw attributes before assignments stay outside math', () => {
+	const md = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
+	for (const attrs of [
+		'1 title="$attr$"', '@click title="a > $attr$"', '[disabled] title="a < b $attr$"',
+		'foo$ title="$attr$"', `1 title=it's data-x="$attr$"`
+	]) {
+		const start = `<div><span ${attrs}>`;
+		assert.equal(md.render(`${start}$y$</span></div>`), `${start}${md.renderInline('$y$')}</span></div>`);
+	}
+});
+
+test('raw dotted element names and boolean attributes keep math out of opening tags', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const [name, attrs] of [['x.foo-bar', 'title="$attr$"'], ['span', 'data-$x$'], ['a', 'hidden data-$$x$$'], ['x.foo-bar', '@bind-$x$'], ['span', 'data-\\(x\\)']]) {
+		const start = `<div><${name} ${attrs}>`;
+		const end = `</${name}></div>`;
+		assert.equal(md.render(`${start}$y$${end}`), `${start}${md.renderInline('$y$')}${end}`);
+	}
+	assert.equal(md.render('<div><span data-$x$>literal</span> $y$</div>'), `<div><span data-$x$>literal</span> ${md.renderInline('$y$')}</div>`);
+	assert.deepEqual(math(md, '<div><span data-$x>literal$</span> $y$</div>'), [['math_inline', 'y']]);
+	assert.deepEqual(math(md, '<div>$x<y - z>w$ and $x<y + z$ then $y>z$</div>'), [['math_inline', 'x<y - z>w'], ['math_inline', 'x<y + z'], ['math_inline', 'y>z']]);
+	assert.deepEqual(math(md, '<div>$x<y + z$ and $u$ if $y>z$</div>'), [['math_inline', 'x<y + z'], ['math_inline', 'u'], ['math_inline', 'y>z']]);
+});
+
+test('nested protected tags can split across blank lines', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const attrs of ['', ' @once', ' [disabled]', '\n  hidden']) {
+			for (const prefix of ['', '\n', 'text ']) {
+				const source = `<div>${prefix}<code${attrs}\n\nclass="sample">$x$</code></div>`;
+				assert.deepEqual(math(md, source), [], source);
+			}
+		}
+		for (const tag of ['code', 'pre', 'script', 'style', 'textarea']) {
+			const nested = `<div>\n  <${tag}\n\ntitle="> $attr$">$x$</${tag}></div>`;
+			assert.deepEqual(math(md, `${nested}\n\n$z$`), [['math_inline', 'z']], tag);
+		}
+	}
+});
+
+test('split HTML attributes preserve Markdown escapes and entities', () => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const attribute of ['title="a &amp; b &#60; c"', 'title="\\* \\&amp; $attr$"']) {
+			const source = `<div>\n<code\n\n${attribute}>$x$</code></div>`;
+			assert.equal(md.render(`${source}\n\n$y$`), plain.render(source) + md.render('$y$'), attribute);
+		}
+	}
+});
+
+test('raw boolean attributes keep math inside protected elements literal', () => {
+	const md = mdIt({ html: true }).use(mdk, { enableMathInlineInHtml: true });
+	const source = '<div><code 1>$x$</code> $y$</div>';
+	assert.equal(md.render(source), `<div><code 1>$x$</code> ${md.renderInline('$y$')}</div>`);
+	for (const tag of ['code', 'pre', 'script', 'style', 'textarea']) {
+		const html = `<div><${tag} hidden @once 1 title="> $attr$">$x$</${tag}> $y$</div>`;
+		assert.deepEqual(math(md, html), [['math_inline', 'y']], tag);
+	}
+	assert.deepEqual(math(md, '<div>$x<code + z$ and $w$</div>'), [['math_inline', 'x<code + z'], ['math_inline', 'w']]);
+});
+
+test('math in raw HTML keeps one source-mapped block per original block', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const source = '<div>\n<p>before $x$ and $$y$$ after</p>\n</div>\n\n<p>$z$</p>';
+	const tokens = md.parse(source, {});
+	assert.deepEqual(tokens.filter(token => token.type === 'html_block').map(token => token.map), [[0, 3], [4, 5]]);
+	assert.deepEqual(tokens.filter(token => token.type === 'html_inline').map(token => token.content), [
+		' and ', ' after</p>\n</div>\n', '</p>'
+	]);
+	assert.deepEqual(md.parse('> <p>before $x$', {}).map(token => token.type), [
+		'blockquote_open', 'html_block', 'math_inline', 'blockquote_close'
+	]);
+});
+
+test('raw HTML math is limited to text and each option is independent', () => {
+	const parser = (options: MarkdownKatexOptions) => mdIt({ html: true }).use(mdk, options);
+	const md = parser(htmlOptions);
+	const source = '<p>$x$ $$y$$ \\(z\\) \\[w\\]</p>';
+	assert.deepEqual(math(parser({}), source), []);
+	assert.deepEqual(math(parser({ enableMathBlockInHtml: true }), source), [['math_inline_block', 'y']]);
+	assert.deepEqual(math(parser({ enableMathInlineInHtml: true }), source), [['math_inline', 'x']]);
+	assert.deepEqual(math(md, source), [['math_inline', 'x'], ['math_inline_block', 'y'], ['math_inline', 'z'], ['math_inline_block', 'w']]);
+	assert.match(md.render('<p>$$x$$</p>'), /^<p><span class="katex-block">.*<\/span><\/p>/);
+	for (const literal of [
+		'<p>It costs $5 today and $10</p>', '<p>\\$x$</p>', '<p>$.get, $.ajax</p>',
+		'<p>$x</p><p>y$</p>', '<div><i title="> $x$">none</i></div>',
+		'<!-- $x$ -->', '<!DOCTYPE html SYSTEM "$x$">', '<?data $x$?>', '<![CDATA[$x$]]>',
+		'<div><code title="</code> $x$">literal</code></div>',
+		'<div><code><code>$x$</code><!-- </code> -->$y$</code></div>',
+		'<pre><span>$$x$$</span></pre>', '<script>if (a < b) { $x$ }</script>',
+		'<style>$x$</style>', '<textarea>\\(x\\)</textarea>'
+	]) {
+		assert.equal(md.render(literal), mdIt({ html: true }).render(literal), literal);
+	}
+	assert.deepEqual(math(md, '<p>$a < b$ then $x$</p>'), [['math_inline', 'a < b'], ['math_inline', 'x']]);
+	for (const comment of ['<!-->', '<!--->']) {
+		assert.deepEqual(math(md, `${comment}\n\n<p>$x$</p>\n\n$y$`), [['math_inline', 'x'], ['math_inline', 'y']]);
+	}
+	assert.deepEqual(math(md, '<div><!--!> $x$ --!> $y$</div>'), [['math_inline', 'y']]);
+	const split = '<div><code>\n\n<span>\n$x$\n</span>\n\n$y$\n\n$$z$$\n\n</code></div>\n\n<p>$w$</p>';
+	assert.deepEqual(math(md, split), [['math_inline', 'w']]);
+	assert.deepEqual(math(md, '<p>$x$</p>'), [['math_inline', 'x']]);
+});

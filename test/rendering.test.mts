@@ -1,0 +1,167 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See LICENSE in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import katex from 'katex';
+import MarkdownIt from 'markdown-it';
+import plugin from '@vscode/markdown-it-katex';
+
+const plain = new MarkdownIt({ html: true });
+const md = new MarkdownIt({ html: true }).use(plugin);
+const bare = new MarkdownIt().use(plugin, { enableBareBlocks: true });
+const html = new MarkdownIt({ html: true }).use(plugin, { enableMathBlockInHtml: true, enableMathInlineInHtml: true });
+
+test('ESM and CommonJS expose the same callable plugin', () => {
+	const require = createRequire(import.meta.url);
+	const cjs: typeof plugin = require('@vscode/markdown-it-katex');
+	assert.equal(cjs, plugin);
+	assert.equal(cjs.default, cjs);
+	assert.match(require('markdown-it')().use(cjs).render('$a$'), /class="katex"/);
+});
+
+// Compare the plugin's wrappers and exact TeX against the installed KaTeX, not a snapshot of its layout.
+function typeset(tex: string, displayMode = false) {
+	return katex.renderToString(tex, { displayMode });
+}
+
+function block(tex: string) {
+	return `<p class="katex-block">${typeset(tex, true)}</p>\n`;
+}
+
+function embedded(tex: string) {
+	return `<span class="katex-block">${typeset(tex, true)}</span>`;
+}
+
+test('currency, escaped, empty and unmatched dollars remain Markdown', () => {
+	for (const source of [
+		'It costs $5.', 'a $ b', 'a $$ b', 'This costs $5.\n\nThat costs $10.', 'This costs $5 and $10.',
+		'a $$$$ b', 'a \\$$x$$ b'
+	]) {
+		assert.equal(md.render(source + '\n'), plain.render(source + '\n'), source);
+	}
+	for (const parser of [md, html]) {
+		const source = '<code>$x</code> `${a}`\n';
+		assert.equal(parser.render(source), plain.render(source));
+	}
+});
+
+test('inline math preserves headings, strips backticks and passes spaces to KaTeX', () => {
+	for (const source of ['$1+1 = 2$', '$`1+1 = 2`$']) {
+		assert.equal(md.render(source + '\n'), `<p>${typeset('1+1 = 2')}</p>\n`);
+	}
+	assert.equal(md.render('# The $N$-eigenvalue problem and two applications\n'),
+		`<h1>The ${typeset('N')}-eigenvalue problem and two applications</h1>\n`);
+	const tex = ' e^{i \\pi} + 1 = 0 ';
+	assert.equal(md.render(`Euler's identity: $${tex}$\n`), `<p>Euler's identity: ${typeset(tex)}</p>\n`);
+	assert.equal(md.render(`Euler's identity: $$${tex}$$\n`), `<p>Euler's identity: ${embedded(tex)}</p>\n`);
+});
+
+test('standalone and embedded displays use different wrappers', () => {
+	assert.equal(md.render('$$1+1 = 2$$\n'), block('1+1 = 2\n'));
+	assert.equal(md.render('$$ 1+1 = 2 $$\n'), block('1+1 = 2 \n'));
+	assert.equal(md.render('a $$1+1 = 2$$ b\n'), `<p>a ${embedded('1+1 = 2')} b</p>\n`);
+	assert.equal(md.render('$$A$$ $$B$$\n'), `<p>${embedded('A')} ${embedded('B')}</p>\n`);
+	const tex = String.raw`\sqrt{\frac{1}{N-1} \sum_{i=1}^N (x_i - \overline{x})^2}`;
+	assert.equal(md.render(`$$\n${tex}\n$$ {#eq-stddev}\n`), block(tex + '\n'));
+});
+
+test('single-dollar environments are displayed even when bare parsing is enabled', () => {
+	const align = String.raw`\begin{align}
+\dot{x} & = \sigma(y-x) \\
+\dot{y} & = \rho x - y - xz \\
+\dot{z} & = -\beta z + xy
+\end{align}`;
+	assert.equal(md.render(`$${align}$\n`), `<p>${typeset(align, true)}</p>\n`);
+	const equation = String.raw`\begin{equation}
+\begin{split}   a &=b+c\\
+      &=e+f
+\end{split}
+\end{equation}`;
+	for (const parser of [md, bare]) {
+		assert.equal(parser.render(`pre $${equation}$ post\n`), `<p>pre ${typeset(equation, true)} post</p>\n`);
+	}
+});
+
+test('bare blocks are opt-in and can immediately follow prose', () => {
+	const equation = '\\begin{equation}\n2\n\\end{equation}';
+	const source = `start\n\n${equation}\n\nend\n`;
+	assert.equal(md.render(source), plain.render(source));
+	assert.equal(bare.render(source), `<p>start</p>\n${block(equation)}<p>end</p>\n`);
+	const align = String.raw`\begin{align} \mathbf{A} \end{align}`;
+	assert.equal(bare.render(`Start\n\n${align}\n\nEnd\n`), `<p>Start</p>\n${block(align)}<p>End</p>\n`);
+	const split = String.raw`\begin{equation}
+\begin{split}
+a = b \\
+c = c
+\end{split}
+\end{equation}`;
+	for (const tex of [equation, split]) {
+		assert.equal(bare.render(`start\n${tex}\nend\n`), `<p>start${block(tex)}end</p>\n`);
+	}
+	const cases = String.raw`\begin{equation}
+f(x) = \begin{cases}
+1 & \text{if ...} \\
+1 & \text{otherwise}
+\end{cases}
+\end{equation}`;
+	assert.equal(bare.render(`Consider\n${cases}\n`), `<p>Consider${block(cases)}</p>\n`);
+});
+
+test('nested and adjacent environments do not terminate a bare block early', () => {
+	const gather = String.raw`\begin{gather}
+        H(x)=\log{\left(\sqrt{2} \right)}h_1(x)+\log{\left(\frac{\sqrt{15}}{3} \right)}h_2(x)+\log{\left(\frac{\sqrt{21}}{3} \right)}h_3(x)
+        \\
+         \displaystyle
+   h_1(x)=\begin{cases}
+    1 \ & \mathrm{if} \  x>=5.5 \\
+    -1 \ &\mathrm{if} \  x<5.5
+    \end{cases}
+    ,\quad \displaystyle
+   h_2(x)=\begin{cases}
+    -1 \ & \mathrm{if} \  x>=4.5 \\
+    1 \ &\mathrm{if} \  x<4.5
+    \end{cases}
+    ,\quad \displaystyle
+   h_3(x)=\begin{cases}
+    1 \ & \mathrm{if} \  x>=3.5 \\
+    -1 \ &\mathrm{if} \  x<3.5
+    \end{cases}
+\end{gather}`;
+	assert.equal(bare.render(`before\n\n${gather}\n\nafter\n`), `<p>before</p>\n${block(gather)}<p>after</p>\n`);
+	const matrix = String.raw`\begin{equation}
+\mathbf{Ha}=\begin{bmatrix}\alpha\\0\\\vdots\\0\end{bmatrix}=\alpha\begin{bmatrix}1\\0\\\vdots\\0\end{bmatrix}=\alpha\mathbf{e}_1
+\end{equation}`;
+	assert.equal(bare.render(`${matrix}\n\nx $\\mathbf{H}$ y\n`), `${block(matrix)}<p>x ${typeset('\\mathbf{H}')} y</p>\n`);
+});
+
+test('math fences preserve line breaks and leave ordinary code alone', () => {
+	const fenced = new MarkdownIt({ html: true }).use(plugin, { enableFencedBlocks: true });
+	for (const [marker, gap] of [['```', '\n\n'], ['~~~', '\n\n'], ['```', '\n']]) {
+		const source = `start${gap}${marker}math\n2\n${marker}${gap}end\n`;
+		assert.equal(fenced.render(source), `<p>start</p>\n${block('2\n')}<p>end</p>\n`);
+	}
+	for (const tex of ['f(x) = ax^2 +\nbx + c\n', 'f(x) = ax^2 + bx + c \\\\\ny = mx + b\n']) {
+		assert.equal(fenced.render('```math\n' + tex + '```\n'), block(tex));
+	}
+	const code = 'start\n```\nf(x) = 2*x\n```\nend\n';
+	assert.equal(fenced.render(code), plain.render(code));
+});
+
+test('inline and display math preserve list markup and intervening Markdown', () => {
+	const list = (...items: string[]) => `<ol>\n${items.map(item => `    <li>${item}</li>\n`).join('')}</ol>`;
+	for (const [source, expected] of [
+		[list('$$x$$'), list(embedded('x'))],
+		[list('$x$'), list(typeset('x'))],
+		[list('$x$', '$$y$$'), list(typeset('x'), embedded('y'))],
+		[list('$$x$$', '$$y$$'), list(embedded('x'), embedded('y'))],
+		[list('$x$', '$y$'), list(typeset('x'), typeset('y'))],
+	]) {
+		assert.equal(html.render(`start\n\n${source}\n\nend\n`), `<p>start</p>\n${expected}\n<p>end</p>\n`);
+	}
+	assert.equal(html.render(`${list('$$x$$')}\n\nmiddle\n\n${list('$$y$$')}\n`),
+		`${list(embedded('x'))}\n<p>middle</p>\n${list(embedded('y'))}\n`);
+});

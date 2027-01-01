@@ -22,9 +22,10 @@ type FormulaEnd = (start: number, index: number) => number;
 const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 export const protectedFences = new WeakSet<Token>();
-const rawTextNames = ['script', 'style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
+const rawTextNames = ['style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
 const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${name}\\s*>`, 'gi')]));
-const protectedNames = `code|pre|svg|math|plaintext|${rawTextNames.join('|')}`;
+const scriptMarker = /<!(?=--)|-->|<\/?script(?=[\t\n\f\r />])/gi;
+const protectedNames = `code|pre|svg|math|plaintext|script|${rawTextNames.join('|')}`;
 const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
 const protectedName = new RegExp(`^(?:${protectedNames})$`);
 const protectedClose = new RegExp(`</(?:${protectedNames})\\s*>`, 'i');
@@ -58,6 +59,10 @@ const rawLookahead = new RegExp(markup);
 const inlineLookahead = new RegExp(/\\[\\`<]|`/.source + '|' + markup.source, 'gi');
 const voidName = /area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr/;
 const voidTag = new RegExp(`^(?:${voidName.source})$`);
+const paragraphEnd = /^(?:address|article|aside|blockquote|center|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|li|listing|main|menu|nav|ol|p|plaintext|pre|search|section|summary|table|ul|xmp)$/;
+const paragraphScope = /^(?:p|applet|button|caption|marquee|object|table|td|th|template)$/;
+const heading = /^h[1-6]$/;
+const definition = /^d[dt]$/;
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; initialTags?: string[]; advance?: () => void }>();
@@ -263,6 +268,7 @@ class TagPairs {
     private closers?: Set<string>;
     private paired?: Set<number>;
     private readonly candidates: RegExp;
+    private rejectedDisplay?: number;
     private displayClosers?: Set<number>;
 
     constructor(
@@ -274,16 +280,34 @@ class TagPairs {
         this.candidates = latex ? /\$|\\(?:\(|\[)/g : /\$/g;
     }
 
-    rejectDisplay({ markup, end, content }: MathMatch) {
-        // A closing $$ in "d$$ and $$e" must not turn " and " into a display.
-        const disabled = this.options && !this.options.enableMathBlockInHtml;
-        if (markup === '$$' && (disabled || (/\S$/.test(content) && /\s/.test(this.src[end])))) {
-            (this.displayClosers ??= new Set()).add(end - 2);
+    rejectDisplay({ markup, end }: MathMatch) {
+        if (markup === '$$') {
+            // The first $$ may be hidden in an attribute or a protected element.
+            this.rejectedDisplay = end - 2;
         }
     }
 
-    isDisplayCloser(pos: number): boolean {
-        return this.displayClosers?.has(pos) ?? false;
+    isDisplayCloser(pos: number, math: MathMatch): boolean {
+        if (math.markup !== '$$') {
+            return false;
+        }
+        if (this.displayClosers?.has(pos)) {
+            return true;
+        }
+        if (this.rejectedDisplay === undefined || pos < this.rejectedDisplay) {
+            return false;
+        }
+        this.rejectedDisplay = undefined;
+        // Don't typeset the separator in "b$$ then $$z$$", but allow an
+        // unmatched opener before a tag followed by a complete "$$ z $$".
+        const disabled = this.options && !this.options.enableMathBlockInHtml;
+        const standalone = math.end === this.src.length || this.src.startsWith('</', math.end)
+            || (this.src[pos - 1] === '>' && /\s/.test(this.src[math.end]));
+        if (!disabled && !math.content.startsWith('</') && (standalone || !/^[,.;:!?]?\s/.test(math.content))) {
+            return false;
+        }
+        (this.displayClosers ??= new Set()).add(pos);
+        return true;
     }
 
     formulaEnd(start: number, index: number, src = this.src): number {
@@ -293,8 +317,8 @@ class TagPairs {
         candidates.lastIndex = start;
         let candidate;
         while ((candidate = candidates.exec(prefix))) {
-            const math = !this.isDisplayCloser(candidate.index) && this.matchMath(src, candidate.index);
-            if (math) {
+            const math = this.matchMath(src, candidate.index);
+            if (math && !this.isDisplayCloser(candidate.index, math)) {
                 if (math.end > index) {
                     const enabled = !options || (math.display ? options.enableMathBlockInHtml : options.enableMathInlineInHtml);
                     if (!enabled || (options ? HtmlContext.crossesBoundary(src, index, math.end) : crossesInlineTag(src, candidate.index, math))) {
@@ -389,27 +413,31 @@ class TagPairs {
 
 export function containsHtml(state: StateInline, math: MathMatch, matchMath: MatchMath, latex: boolean): boolean {
     const { markup, content, end } = math;
-    if (markup === '$$' && inlinePairs.get(state)?.isDisplayCloser(state.pos)) {
+    if (markup === '$$' && inlinePairs.get(state)?.isDisplayCloser(state.pos, math)) {
         return true;
     }
     if (!content.includes('<')) {
         return false;
     }
+    const crosses = crossesInlineTag(state.src, state.pos, math);
+    if (crosses && markup !== '$$') {
+        return true;
+    }
     const pos = content.search(angle);
     const start = state.pos + markup.length;
-    if (pos < 0 || state.src.indexOf('<', start + pos + 1) < 0) {
-        return crossesInlineTag(state.src, state.pos, math);
+    if (!crosses && (pos < 0 || state.src.indexOf('<', start + pos + 1) < 0)) {
+        return false;
     }
     let pairs = inlinePairs.get(state);
     if (!pairs) {
         pairs = new TagPairs(state.src, matchMath, latex);
         inlinePairs.set(state, pairs);
     }
-    if (crossesInlineTag(state.src, state.pos, math)) {
+    if (crosses || pairs.has(start + pos, end, state)) {
         pairs.rejectDisplay(math);
         return true;
     }
-    return pairs.has(start + pos, end, state);
+    return false;
 }
 
 // Markdown can split one HTML element into several blocks at blank lines.
@@ -417,6 +445,8 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
 class HtmlContext {
     private readonly protectedTags: string[] = [];
     private openCounts?: Map<string, number>;
+    private paragraphScopes?: string[];
+    private scriptState: 'data' | 'escaped' | 'doubleEscaped' = 'data';
     private plaintext = false;
     followingInline?: string;
     private containers?: number[];
@@ -425,41 +455,68 @@ class HtmlContext {
     private quote = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
-    constructor(private readonly onTag?: (tag: string) => void, readonly openTags: string[] = []) {}
+    constructor(private readonly onTag?: (tag: string) => void, readonly openTags: string[] = []) {
+        if (openTags.length) {
+            this.paragraphScopes = openTags.filter(tag => paragraphScope.test(tag));
+        }
+    }
 
     openTag(name: string) {
         this.openTags.push(name);
+        if (paragraphScope.test(name)) {
+            (this.paragraphScopes ??= []).push(name);
+        }
         if (this.openCounts) {
             this.openCounts.set(name, (this.openCounts.get(name) ?? 0) + 1);
         }
     }
 
     private closeTag(name: string) {
-        if (!this.openCounts && this.openTags.at(-1) === name) {
-            this.openTags.pop();
-            return;
-        }
         // An ancestor end tag closes intervening elements, e.g. <ul><li>one</ul>.
         // Index only on a mismatch so repeated stray closers never rescan the stack.
-        if (!this.openCounts) {
+        if (!this.openCounts && this.openTags.at(-1) !== name) {
             this.openCounts = new Map();
             for (const tag of this.openTags) {
                 this.openCounts.set(tag, (this.openCounts.get(tag) ?? 0) + 1);
             }
         }
-        if (!this.openCounts.get(name)) {
+        if (this.openCounts && !this.openCounts.get(name)) {
             return;
         }
         while (this.openTags.length) {
             const tag = this.openTags.pop()!;
-            this.openCounts.set(tag, this.openCounts.get(tag)! - 1);
+            this.openCounts?.set(tag, this.openCounts.get(tag)! - 1);
+            if (this.paragraphScopes?.at(-1) === tag) {
+                this.paragraphScopes.pop();
+            }
             if (tag === name) {
                 break;
             }
         }
     }
 
+    private closeParagraph(name: string) {
+        // Only close a paragraph in HTML button scope, not one outside a button or table.
+        if (this.paragraphScopes?.at(-1) === 'p' && paragraphEnd.test(name)) {
+            this.closeTag('p');
+        }
+    }
+
+    private closeImplied(name: string) {
+        this.closeParagraph(name);
+        const top = this.openTags.at(-1);
+        if (top && ((top === name && (name === 'li' || name === 'a' || name === 'button'))
+            || (top === 'option' && (name === 'option' || name === 'optgroup'))
+            || (heading.test(top) && heading.test(name))
+            || (definition.test(top) && definition.test(name)))) {
+            this.closeTag(top);
+        }
+    }
+
     trackContainer(token: Token) {
+        if (!this.protected && !token.hidden && (token.nesting === 1 || token.type === 'hr' || token.type === 'math_block')) {
+            this.closeParagraph(token.type === 'math_block' ? 'p' : token.tag);
+        }
         if (token.type === 'blockquote_open' || token.type === 'list_item_open') {
             (this.containers ??= []).push(this.protectedTags.length);
         } else if (token.type === 'blockquote_close' || token.type === 'list_item_close') {
@@ -523,6 +580,9 @@ class HtmlContext {
                 break;
             } else if (char === '>') {
                 const top = this.protectedTags.at(-1);
+                if (!top && this.openTags.length && this.tag[0] !== '/') {
+                    this.closeImplied(this.tag);
+                }
                 if (this.tag === '/' + top) {
                     this.protectedTags.pop();
                 } else if (protectedName.test(this.tag)) {
@@ -569,6 +629,33 @@ class HtmlContext {
         return undefined;
     }
 
+    private scanScript(src: string, pos: number): number {
+        // In double-escaped script data </script> returns to escaped data, not HTML.
+        // Leave the dashes of <!-- visible so <!--> can immediately end the escape.
+        scriptMarker.lastIndex = pos;
+        let match;
+        while ((match = scriptMarker.exec(src))) {
+            const marker = match[0];
+            if (marker === '-->') {
+                this.scriptState = 'data';
+            } else if (marker === '<!') {
+                if (this.scriptState === 'data') {
+                    this.scriptState = 'escaped';
+                }
+            } else if (marker[1] === '/') {
+                if (this.scriptState !== 'doubleEscaped') {
+                    this.scriptState = 'data';
+                    this.tag = '/script';
+                    return scriptMarker.lastIndex;
+                }
+                this.scriptState = 'escaped';
+            } else if (this.scriptState === 'escaped') {
+                this.scriptState = 'doubleEscaped';
+            }
+        }
+        return src.length;
+    }
+
     scan(src: string, math?: {
         angle: FormulaEnd;
         text?(start: number, end: number): void;
@@ -582,6 +669,10 @@ class HtmlContext {
                 }
             } else {
                 const top = this.protectedTags.at(-1);
+                if (top === 'script') {
+                    pos = this.scanScript(src, pos);
+                    continue;
+                }
                 const close = top && rawTextClosers.get(top);
                 if (close) {
                     close.lastIndex = pos;
@@ -775,31 +866,39 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
             candidates.lastIndex = 0;
             let candidate;
             while ((candidate = candidates.exec(run))) {
-                const math = matchMath(run, candidate.index);
-                if (!math || pairs?.isDisplayCloser(start + candidate.index)) {
+                const pos = start + candidate.index;
+                const math = matchMath(src, pos);
+                if (!math || pairs?.isDisplayCloser(pos, math)) {
                     continue;
                 }
-                candidates.lastIndex = math.end;
+                if (math.end > end) {
+                    if (math.markup === '$$') {
+                        getPairs().rejectDisplay(math);
+                    }
+                    continue;
+                }
+                candidates.lastIndex = math.end - start;
                 if (!(math.display ? options?.enableMathBlockInHtml : options?.enableMathInlineInHtml)) {
                     continue;
                 }
-                pushHtml(start + candidate.index);
+                pushHtml(pos);
                 const part = new state.Token(math.display ? 'math_inline_block' : 'math_inline', 'math', 0);
                 part.level = token.level;
                 part.block = true;
                 part.markup = math.markup;
                 part.content = decodeHtmlMath(math.content, state.md);
                 tokens.push(part);
-                offset = start + math.end;
+                offset = math.end;
             }
         }
         let pairs: TagPairs | undefined;
+        const getPairs = () => pairs ??= new TagPairs(src, matchMath, !!options?.enableLatexDelimiters, options);
         context.scan(src, {
             text,
             angle(start, index) {
-                pairs ??= new TagPairs(src, matchMath, !!options?.enableLatexDelimiters, options);
-                const end = pairs.formulaEnd(start, index);
-                return end > index && pairs.has(index, end, context) ? index : end;
+                const tags = getPairs();
+                const end = tags.formulaEnd(start, index);
+                return end > index && tags.has(index, end, context) ? index : end;
             }
         });
         pushHtml(src.length);

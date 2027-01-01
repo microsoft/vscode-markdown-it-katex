@@ -1,6 +1,6 @@
 name: Node.js CI
 
-on: [push]
+on: [push, pull_request]
 
 permissions: {}
 
@@ -18,6 +18,35 @@ jobs:
           node-version-file: .nvmrc
       - run: npm ci
       - run: npm run compile
-      - run: npm test
+      - name: Check out the reference parser
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          path: dist/test-baseline
+          sparse-checkout: src
+          persist-credentials: false
+      - run: npm exec -- tsc -p dist/test-baseline
+      - name: Fetch pinned compatibility fixtures
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir fixtures
+          cd fixtures
+          curl -fsSL --retry 3 https://spec.commonmark.org/0.31.2/spec.json -o spec.json
+          echo 'd431b29d97b6f73e69d547109cf5081578fac931e72afe95639ebe766c1b2a20  spec.json' | sha256sum -c -
+          fetch() {
+            curl -fsSL --retry 3 "https://codeload.github.com/$1/tar.gz/$2" |
+              tar -xz --strip-components="$3" "${1#*/}-$2/$4"
+          }
+          fetch markdown-it/markdown-it 4949a10120d101bdca48bf1b13f9e790d6f2049e 3 test/fixtures/markdown-it
+          fetch html5lib/html5lib-tests c5495c539ca8a79c3c5107f5f14010bcff9a35d5 1 tokenizer
+          fetch jquery/api.jquery.com 8280e688ed72d47409419aef35048cd733e0c8e9 1 entries
+      - name: Test with the locked and VS Code versions of markdown-it
         env:
           CI: true
+          KATEX_TEST_BASELINE: dist/test-baseline/dist/index.js
+          KATEX_TEST_FIXTURES: ${{ runner.temp }}/fixtures
+        run: |
+          npm test
+          npm install --no-save markdown-it@14.3.3
+          npm test

@@ -29,8 +29,7 @@
     "scripts": {
         "compile": "tsc -p .",
         "watch": "tsc -p . -watch",
-        "test": "node test/all.js && node test/angles.js && node test/corpus.mjs && tsc --noEmit --strict --module Node16 --target ES2022 test/exports.mts",
-        "test-render": "node test/test-render.js test/test.md > test/out.html"
+        "test": "tsc -p test && node --test \"test/*.test.mts\""
     },
     "engines": {
         "node": ">=24.23.0",
@@ -67,10 +66,10 @@
     },
     "devDependencies": {
         "@types/markdown-it": "^12.2.3",
+        "@types/node": "^24.0.0",
         "markdown-it": "^14.0.0",
         "markdown-it-testgen": "^0.1.6",
         "parse5": "^8.1.1",
-        "tape": "^5.6.0",
         "typescript": "^5.3.0"
     }
 }
