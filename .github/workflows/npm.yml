@@ -44,6 +44,10 @@ jobs:
           fetch markdown-it/markdown-it 4949a10120d101bdca48bf1b13f9e790d6f2049e 3 test/fixtures/markdown-it
           fetch html5lib/html5lib-tests c5495c539ca8a79c3c5107f5f14010bcff9a35d5 1 tokenizer
           fetch jquery/api.jquery.com 8280e688ed72d47409419aef35048cd733e0c8e9 1 entries
+          mkdir wpt
+          for name in adoption01 adoption02 blocks inbody01 tables01 math svg namespace-sensitivity void-in-phrasing; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/web-platform-tests/wpt/8746bafe086e036b5e5be028ac200e4a595ef3d0/html/syntax/parsing/resources/$name.dat" -o "wpt/$name.dat"
+          done
       - name: Test with the locked and VS Code versions of markdown-it
         env:
           CI: true

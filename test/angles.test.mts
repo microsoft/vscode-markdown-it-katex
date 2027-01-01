@@ -4,11 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import path from 'node:path';
 import { test } from 'node:test';
 import MarkdownIt from 'markdown-it';
 import plugin from '@vscode/markdown-it-katex';
+import { mainPlugin } from './compatibility.mts';
 
 const options = { enableMathInlineInHtml: true, enableMathBlockInHtml: true, enableLatexDelimiters: true };
 const plain = new MarkdownIt({ html: true });
@@ -26,8 +25,7 @@ function parser(math: typeof plugin, html: boolean) {
 
 const noHtml = parser(plugin, false);
 const md = parser(plugin, true);
-const baseline = process.env.KATEX_TEST_BASELINE;
-const main = baseline && parser(createRequire(import.meta.url)(path.resolve(baseline)).default, true);
+const main = mainPlugin && parser(mainPlugin, true);
 
 function* spaced([first, ...rest]: string[]): Generator<string> {
 	if (!rest.length) {
@@ -71,6 +69,17 @@ test('adjacent comparisons and subscripts do not open HTML tags or consume link 
 	assert.equal(rendered.render(mixed), mathOnly.render('$a<b >c$ and $<x >^2$')
 		+ `<div>${mathOnly.renderInline('$a<bc >d$ and $a<x1\t>b$')}</div>\n`
 		+ plain.render('$a<b >c$<i>note</i></b>'));
+});
+
+test('a slash on a formatting tag does not give its closer to a comparison', () => {
+	for (const tag of ['b', 'i', 'a', 's', 'u']) {
+		for (const ending of ['>', '/>', ' />', ' class=a/>', ' class=a />', ' class="a"/>', ' hidden/>']) {
+			const expr = `a<${tag}>c`;
+			for (const template of ['Before MATH', '<div>MATH</div>']) {
+				check(md, template.replace('MATH', `<${tag}${ending}MATH</${tag}>`), `$${expr}$`, `INLINE(${expr})`);
+			}
+		}
+	}
 });
 
 for (const [open, close, mode] of [

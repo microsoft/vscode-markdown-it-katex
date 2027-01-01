@@ -30,17 +30,21 @@ The angle tests vary spacing at each token boundary and compare formulas with
 HTML-disabled parsing and genuine tags with plain markdown-it. The corpus uses
 parse5's tokenizer modes and HTML trees to test text-only elements, escaped
 script data, split tags and end tags implied by a sibling or ancestor.
-A trailing formula checks that entity decoding resumes in the correct context.
+The corpus checks entity decoding against the formula's ancestors in stock
+markdown-it output, including after blockquotes, list items, headings and
+table cells. It also checks that literal displays preserve subsequent Markdown
+blocks and their source lines.
 
 [CI](.github/workflows/npm.yml) runs on pull requests and pushes to `main`.
 It tests both the locked markdown-it version and VS Code's version (14.3.3), with two additional
 checks. Set either environment variable before `npm test` to repeat that check locally:
 
 - `KATEX_TEST_BASELINE`: path to `dist/index.js` in a compiled checkout of
-  `main` for comparisons of dollar-delimited angles.
+  `main` for comparisons of dollar-delimited angles, spacing and punctuation.
 - `KATEX_TEST_FIXTURES`: directory containing CommonMark's `spec.json`, the
-  `markdown-it` fixture directory, html5lib's `tokenizer` and the jQuery API's
-  `entries`. Tests compare unmodified Markdown examples with stock markdown-it
+  `markdown-it` fixture directory, html5lib's `tokenizer`, the jQuery API's
+  `entries` and `wpt` with the selected Web Platform Tests HTML tree-construction
+  `.dat` files. Tests compare unmodified Markdown examples with stock markdown-it
   in default and HTML math modes, then insert math into upstream examples
   where it should remain literal. Use the versions pinned in the workflow.
 
@@ -155,7 +159,8 @@ console.log(chemResult);
 
 Common programming expressions such as `$(this).hide(); $("#id").show()`,
 `$.get, $.ajax` and `echo $1 $#` stay literal. Complete formulas such as
-`$("x")$` and `$.x$` still render. Escape a literal dollar sign as `\$` or put
+`$("x")$` and `$.x$` still render, as do padded formulas followed by
+punctuation, such as `What is $ x^2 $?`. Escape a literal dollar sign as `\$` or put
 code in backticks to avoid ambiguity.
 
 A display formula on the line immediately after list item text stays in that item.
@@ -191,6 +196,9 @@ inserting typeset HTML in the `alt` attribute.
 Inside HTML, `<div>$a &lt; b$</div>` renders the inequality `a < b`. When blank
 lines separate a Markdown formula from its enclosing HTML tags, character
 references in the formula are decoded even with both raw HTML math options off.
+If a blockquote, list item, heading or table cell implicitly closes the HTML
+element, formulas outside it keep their Markdown character references.
+A trailing slash on a non-void HTML tag such as `<span/>` does not close it.
 Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Bare identifiers
 in angle brackets can include spaces or tabs before `>`. Expressions such as
 `$a <b> c$`, `$a<b >c$`, `$<x >^2$`, `$a<bc>d$`, `$<xy>$` and `$a<x1>b$`

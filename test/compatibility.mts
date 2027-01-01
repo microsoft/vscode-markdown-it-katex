@@ -10,6 +10,9 @@ import path from 'node:path';
 import MarkdownIt from 'markdown-it';
 import plugin from '@vscode/markdown-it-katex';
 
+const baseline = process.env.KATEX_TEST_BASELINE;
+export const mainPlugin: typeof plugin | undefined = baseline ? createRequire(import.meta.url)(path.resolve(baseline)).default : undefined;
+
 interface FixtureFile {
 	file: string;
 	fixtures: { first: { text: string; range: number[] } }[];

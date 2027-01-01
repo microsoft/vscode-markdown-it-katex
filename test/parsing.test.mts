@@ -425,6 +425,21 @@ test('silent paragraph probes leave protected displays in source order', () => {
 	}
 });
 
+test('Markdown containers restore outer tags without losing nested or reconstructed formatting', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		const probe = String.raw`$\text{\&amp;lt;}$`;
+		const outside = ['math_inline', String.raw`\text{\&amp;lt;}`];
+		const inside = ['math_inline', String.raw`\text{\&lt;}`];
+		const nested = `<div>outer\n\n> <div>inner\n>\n> ${probe}\n\n${probe}\n\n</div>\n\n${probe}`;
+		assert.deepEqual(math(md, nested), [inside, inside, outside]);
+		assert.deepEqual(math(md, `- <div>one\n\n  ${probe}\n- ${probe}\n\n${probe}`), [inside, outside, outside]);
+		assert.deepEqual(math(md, `> <div><em><b>one\n\n${probe}</b> ${probe}</em> ${probe}`), [inside, inside, outside]);
+		assert.deepEqual(math(md, `> <div><code>one\n\n$x$</code> ${probe}`), [outside]);
+		assert.deepEqual(math(md, `> <div><textarea>one\n\n</textarea> ${probe}</div> ${probe}`), [inside, outside]);
+	}
+});
+
 test('Markdown container ends close local pre elements, not outer or raw text protection', () => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, options);

@@ -23,18 +23,18 @@ const htmlPresence = new WeakMap<StateBlock, boolean>();
 const blockSource = new WeakMap<Token, string>();
 export const protectedFences = new WeakSet<Token>();
 const rawTextNames = ['style', 'textarea', 'title', 'iframe', 'xmp', 'noembed', 'noframes', 'noscript'];
-const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${name}\\s*>`, 'gi')]));
+const tagBoundary = /[\t\n\f\r />]/;
+const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${name}(?=${tagBoundary.source})`, 'gi')]));
 const scriptMarker = /<!(?=--)|<\/?script(?=[\t\n\f\r />])|>/gi;
 const protectedNames = `code|pre|svg|math|plaintext|script|${rawTextNames.join('|')}`;
 const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
 const protectedName = new RegExp(`^(?:${protectedNames})$`);
-const protectedClose = new RegExp(`</(?:${protectedNames})\\s*>`, 'i');
 const splitProtectedClose = new RegExp(`</(?:${protectedNames})\\s*$`, 'i');
 const htmlEntity = /&[a-z#][a-z0-9]{1,31};/gi;
 
 // Raw HTML also permits names outside Markdown's ASCII tag grammar.
-const rawName = /[a-z][^\s<>/$\\]*<?/;
-const tag = new RegExp(`</${rawName.source}(?=\\s*>)|` + /<[a-z][a-z0-9.-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/.source);
+const rawName = /[a-z][^\s<>/$\\]*(?:<[^\s<>/$\\]*)?/;
+const tag = new RegExp(`</${rawName.source}(?=${tagBoundary.source})|` + /<[a-z][a-z0-9.-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/.source);
 const rawAttributes = /(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>`=]+))?)+\s*\/?>/;
 // Accept unusual boolean names containing math delimiters, without turning
 // TeX operators in "<a | Y>" or "<y - z>" into boolean attributes.
@@ -63,6 +63,11 @@ const paragraphEnd = /^(?:address|article|aside|blockquote|center|dd|details|dia
 const paragraphScope = /^(?:p|applet|button|caption|marquee|object|table|td|th|template)$/;
 const heading = /^h[1-6]$/;
 const definition = /^d[dt]$/;
+const formatting = /^(?:a|b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)$/;
+const formattingBoundary = /^(?:applet|caption|marquee|object|td|th|template)$/;
+const tableFrame = /^(?:table|colgroup|tbody|tfoot|thead|tr)$/;
+const cellName = /^(?:td|th)$/;
+const foreignIntegration = /^(?:desc|foreignobject|mi|mo|mn|ms|mtext|annotation-xml)$/;
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; initialTags?: string[]; advance?: () => void }>();
@@ -71,10 +76,12 @@ export function closesProtectedHtml(state: StateBlock, line: string, index: numb
     if (!state.md.options.html || (!line.includes('>') && !line.includes('</'))) {
         return false;
     }
-    const closingTag = line.includes('</') && protectedClose.test(line);
-    const split = !closingTag && index + 1 < end && splitProtectedClose.test(line)
+    // An ancestor's end tag may also terminate a protected element. Leave
+    // the tag itself to Markdown-it, which may escape it outside raw HTML.
+    const closingTag = /<\/[a-z]/i.test(line);
+    const split = closingTag && index + 1 < end && splitProtectedClose.test(line)
         && state.src[state.bMarks[index + 1] + state.tShift[index + 1]] === '>';
-    if (!closingTag && !split && !/--!?>|\]\]>|\?>/.test(line)) {
+    if (!closingTag && !/--!?>|\]\]>|\?>/.test(line)) {
         return false;
     }
     // Check earlier blocks only at a potential boundary. A closing tag written
@@ -163,7 +170,7 @@ export function isLiteral(tokens: Token[]): boolean {
 }
 
 export function decodeHtmlMath(content: string, md: StateCore['md'], tokens?: Token[]): string {
-    if (!content.includes('&') || (tokens && (!md.options.html || !scanInline(tokens, true)?.html.openTags.length))) {
+    if (!content.includes('&') || (tokens && (!md.options.html || !scanInline(tokens, true)?.html.inHtml))) {
         return content;
     }
     // With backslashes, unescaping the whole formula would strip TeX escapes such as \{ and \\.
@@ -341,7 +348,8 @@ class TagPairs {
         // Index once, even for a paragraph with many distinct operands.
         if (!this.closers) {
             this.closers = new Set();
-            for (const match of this.src.matchAll(/<\/([a-z][a-z0-9]*)\s*>/gi)) {
+            const pattern = this.options ? /<\/([a-z][a-z0-9]*)(?=[\t\n\f\r />])/gi : /<\/([a-z][a-z0-9]*)\s*>/gi;
+            for (const match of this.src.matchAll(pattern)) {
                 this.closers.add(match[1].toLowerCase());
             }
         }
@@ -444,7 +452,8 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
     private readonly protectedTags: string[] = [];
-    private openCounts?: Map<string, number>;
+    private positions?: Map<string, number[]>;
+    private reopen?: string[];
     private paragraphScopes?: string[];
     private scriptState: 'data' | 'escaped' | 'doubleEscaped' = 'data';
     private plaintext = false;
@@ -462,37 +471,100 @@ class HtmlContext {
     }
 
     openTag(name: string) {
+        if (this.positions) {
+            this.indexTag(name, this.openTags.length);
+        }
         this.openTags.push(name);
+        const top = this.protectedTags.at(-1);
+        if (protectedName.test(name) || ((top === 'svg' || top === 'math') && foreignIntegration.test(name))) {
+            this.protectedTags.push(name);
+        }
         if (paragraphScope.test(name)) {
             (this.paragraphScopes ??= []).push(name);
         }
-        if (this.openCounts) {
-            this.openCounts.set(name, (this.openCounts.get(name) ?? 0) + 1);
+    }
+
+    private indexTag(name: string, index: number) {
+        const stack = this.positions!.get(name);
+        if (stack) {
+            stack.push(index);
+        } else {
+            this.positions!.set(name, [index]);
         }
     }
 
-    private closeTag(name: string) {
-        // An ancestor end tag closes intervening elements, e.g. <ul><li>one</ul>.
-        // Index only on a mismatch so repeated stray closers never rescan the stack.
-        if (!this.openCounts && this.openTags.at(-1) !== name) {
-            this.openCounts = new Map();
-            for (const tag of this.openTags) {
-                this.openCounts.set(tag, (this.openCounts.get(tag) ?? 0) + 1);
-            }
+    private popTag() {
+        const name = this.openTags.pop()!;
+        this.positions?.get(name)?.pop();
+        while (this.openTags.at(-1) === '') {
+            this.openTags.pop();
         }
-        if (this.openCounts && !this.openCounts.get(name)) {
+        if (formattingBoundary.test(name)) {
+            this.reopen = undefined;
+        }
+        if (this.protectedTags.at(-1) === name) {
+            this.protectedTags.pop();
+        }
+        if (this.paragraphScopes?.at(-1) === name) {
+            this.paragraphScopes.pop();
+        }
+        return name;
+    }
+
+    private closeTag(name: string) {
+        if (this.openTags.at(-1) === name) {
+            this.popTag();
             return;
         }
-        while (this.openTags.length) {
-            const tag = this.openTags.pop()!;
-            this.openCounts?.set(tag, this.openCounts.get(tag)! - 1);
-            if (this.paragraphScopes?.at(-1) === tag) {
-                this.paragraphScopes.pop();
+        // Index only on a mismatch so repeated stray or out-of-scope end
+        // tags never rescan the stack.
+        if (!this.positions) {
+            this.positions = new Map();
+            this.openTags.forEach((tag, index) => this.indexTag(tag, index));
+        }
+        const index = this.positions.get(name)?.at(-1);
+        if (index === undefined || (this.positions.get('table')?.at(-1) ?? -1) > index) {
+            return;
+        }
+        if (name === 'form' && !this.positions.get('template')?.length) {
+            // </form> removes just the form, not its descendants. Keep their
+            // indices stable until the last descendant is popped.
+            this.openTags[index] = '';
+            this.positions.get(name)!.pop();
+            return;
+        }
+        const top = this.protectedTags.at(-1);
+        if (top && (this.positions.get(top)?.at(-1) ?? -1) > index && !tableFrame.test(name) && !cellName.test(name)) {
+            // A generic inline end tag cannot pop through a pre element.
+            if (top === 'pre' && !(paragraphEnd.test(name) || paragraphScope.test(name) || name === 'select')) {
+                return;
             }
-            if (tag === name) {
-                break;
+            if (foreignIntegration.test(top) && name !== 'svg' && name !== 'math') {
+                return;
             }
         }
+        this.closeTo(index, true);
+    }
+
+    private closeTo(depth: number, explicit: boolean) {
+        while (this.openTags.length > depth) {
+            const tag = this.popTag();
+            if ((!explicit || this.openTags.length > depth) && formatting.test(tag)) {
+                (this.reopen ??= []).push(tag);
+            }
+        }
+    }
+
+    // Defer reconstruction until text resumes. A run of ancestor end tags
+    // should not pop and re-open the same formatting stack at each step.
+    private restoreFormatting() {
+        if (!this.reopen) {
+            return;
+        }
+        while (this.reopen.length) {
+            this.openTag(this.reopen.pop()!);
+        }
+        this.reopen = undefined;
     }
 
     private closeParagraph(name: string) {
@@ -504,6 +576,10 @@ class HtmlContext {
 
     private closeImplied(name: string) {
         this.closeParagraph(name);
+        const scope = this.paragraphScopes?.at(-1);
+        if (scope && ((cellName.test(scope) && cellName.test(name)) || (scope === 'table' && name === 'table'))) {
+            this.closeTag(scope);
+        }
         const top = this.openTags.at(-1);
         if (top && ((top === name && (name === 'li' || name === 'a' || name === 'button'))
             || (top === 'option' && (name === 'option' || name === 'optgroup'))
@@ -514,23 +590,38 @@ class HtmlContext {
     }
 
     trackContainer(token: Token) {
+        // A Markdown-generated paragraph or other block start breaks out of
+        // foreign content. A display kept as literal text inserts no such tag.
+        if (!token.hidden && !this.tag && !this.until && (token.nesting === 1 || token.type === 'hr') && paragraphEnd.test(token.tag)) {
+            while (this.protectedTags.at(-1) === 'svg' || this.protectedTags.at(-1) === 'math') {
+                this.popTag();
+            }
+        }
         if (!this.protected && !token.hidden && (token.nesting === 1 || token.type === 'hr' || token.type === 'math_block')) {
             this.closeParagraph(token.type === 'math_block' ? 'p' : token.tag);
+            this.restoreFormatting();
         }
-        if (token.type === 'blockquote_open' || token.type === 'list_item_open') {
-            (this.containers ??= []).push(this.protectedTags.length);
-        } else if (token.type === 'blockquote_close' || token.type === 'list_item_close') {
-            const depth = this.containers?.pop();
-            // A container end closes local pre elements, but raw text consumes
-            // the end tag literally and browsers can reopen inline code.
-            if (depth !== undefined && !this.until && !this.tag) {
-                for (let i = this.protectedTags.length - 1; i >= depth; i--) {
-                    if (this.protectedTags[i] === 'pre') {
-                        this.protectedTags.splice(i, 1);
-                    } else if (this.protectedTags[i] !== 'code') {
-                        break;
-                    }
-                }
+        if (!token.nesting || token.hidden) {
+            return;
+        }
+        const cell = cellName.test(token.tag);
+        if (!cell && token.tag !== 'blockquote' && token.tag !== 'li' && !heading.test(token.tag)) {
+            return;
+        }
+        if (token.nesting === 1) {
+            (this.containers ??= []).push(this.openTags.length);
+            return;
+        }
+        const depth = this.containers?.pop();
+        const top = this.protectedTags.at(-1);
+        // Inside raw text or unfinished markup the generated end tag is not an HTML boundary.
+        if (depth === undefined || this.plaintext || this.until || this.tag || top === 'script' || (top && rawTextClosers.has(top))) {
+            return;
+        }
+        if (this.openTags.length > depth) {
+            this.closeTo(depth, false);
+            if (cell) {
+                this.reopen = undefined;
             }
         }
     }
@@ -550,7 +641,15 @@ class HtmlContext {
     }
 
     get protected(): boolean {
+        this.restoreFormatting();
         return !!(this.plaintext || this.protectedTags.length || this.until || this.tag);
+    }
+
+    get inHtml(): boolean {
+        this.restoreFormatting();
+        // A paragraph directly in a table or row is inserted before the
+        // table, so only an element outside that table can enclose it.
+        return this.openTags.length > 0 && !(this.openTags[0] === 'table' && tableFrame.test(this.openTags.at(-1)!));
     }
 
     private get continuesAttributes(): boolean {
@@ -569,6 +668,39 @@ class HtmlContext {
         return pos + end.index + end[0].length;
     }
 
+    private finishTag(name: string, selfClosing: boolean) {
+        const closing = name[0] === '/';
+        if (this.reopen && (!closing || formatting.test(name.slice(1)))) {
+            this.restoreFormatting();
+        }
+        const top = this.protectedTags.at(-1);
+        if (!top) {
+            this.onTag?.(name);
+        }
+        if (closing) {
+            this.closeTag(name.slice(1));
+            return;
+        }
+        const foreignParent = top === 'svg' || top === 'math';
+        if ((cellName.test(name) || (name !== 'table' && tableFrame.test(name)) || name === 'caption')
+            && (foreignParent || !this.paragraphScopes?.includes('table'))) {
+            return;
+        }
+        if ((!top || foreignIntegration.test(top)) && this.openTags.length) {
+            this.closeImplied(name);
+            this.restoreFormatting();
+        }
+        if (name === 'plaintext') {
+            // The HTML tokenizer never leaves PLAINTEXT, even for </plaintext>.
+            this.plaintext = !this.protectedTags.includes('svg') && !this.protectedTags.includes('math');
+        } else if (name !== '!' && !voidTag.test(name)) {
+            // A trailing slash only closes elements in foreign content.
+            if (!selfClosing || !(foreignParent || name === 'svg' || name === 'math')) {
+                this.openTag(name);
+            }
+        }
+    }
+
     private continueTag(src: string, pos: number, requireEnd = false): number {
         while (this.tag && pos < src.length) {
             const char = src[pos++];
@@ -579,28 +711,7 @@ class HtmlContext {
             } else if (requireEnd && char === '<') {
                 break;
             } else if (char === '>') {
-                const top = this.protectedTags.at(-1);
-                if (!top && this.openTags.length && this.tag[0] !== '/') {
-                    this.closeImplied(this.tag);
-                }
-                if (this.tag === '/' + top) {
-                    this.protectedTags.pop();
-                } else if (protectedName.test(this.tag)) {
-                    const foreign = top === 'svg' || top === 'math' || this.tag === 'svg' || this.tag === 'math';
-                    if (this.tag === 'plaintext') {
-                        // The HTML tokenizer never leaves PLAINTEXT, even for </plaintext>.
-                        this.plaintext = !this.protectedTags.includes('svg') && !this.protectedTags.includes('math');
-                    } else if (!foreign || src[pos - 2] !== '/' || this.attribute === 'unquoted') {
-                        this.protectedTags.push(this.tag);
-                    }
-                } else if (!this.protectedTags.length) {
-                    this.onTag?.(this.tag);
-                    if (this.tag[0] === '/') {
-                        this.closeTag(this.tag.slice(1));
-                    } else if (this.tag !== '!' && src[pos - 2] !== '/' && !voidTag.test(this.tag)) {
-                        this.openTag(this.tag);
-                    }
-                }
+                this.finishTag(this.tag, src[pos - 2] === '/' && this.attribute !== 'unquoted');
                 this.tag = '';
                 this.attribute = 'name';
             } else if ((this.attribute === 'beforeValue' || this.tag === '!') && (char === '"' || char === "'")) {
@@ -671,6 +782,9 @@ class HtmlContext {
                     return;
                 }
             } else {
+                if (this.reopen && !src.startsWith('</', pos)) {
+                    this.restoreFormatting();
+                }
                 const top = this.protectedTags.at(-1);
                 if (top === 'script') {
                     pos = this.scanScript(src, pos);
@@ -682,7 +796,7 @@ class HtmlContext {
                     if (!close.test(src)) {
                         return;
                     }
-                    this.protectedTags.pop();
+                    this.tag = '/' + top;
                     pos = close.lastIndex;
                     continue;
                 }
@@ -813,7 +927,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     token.tag = token.markup = '';
                     token.children = [];
                 }
-            } else if (token.type === 'math_block' && context.openTags.length) {
+            } else if (token.type === 'math_block' && context.inHtml) {
                 token.content = decodeHtmlMath(token.content, state.md);
             }
             if (token.type === 'inline' && token.children) {

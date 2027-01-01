@@ -46,13 +46,23 @@ function findClosing(src: string, start: number, open: string, close: string): n
 const programmingCloser = /\$(?:\.[a-zA-Z_]|\(\s*(?:["'#]|\w+\s*\))|[#?@])/y;
 
 function programmingDollars(src: string, content: string, close: number): boolean {
-    // A prefix alone is ambiguous: $.x^2$ and $("x") + y$ are valid TeX.
-    const call = /^(?:\.[a-zA-Z_]|\(\s*["'#]|\(\s*\w+\s*\)\.)/.test(content);
-    if (content.startsWith('#') || (call && /\s$/.test(content))) {
+    if (content.startsWith('#') || (/^[?@]\s/.test(content) && /\s$/.test(content))) {
         return true;
     }
+    // Require evidence on both sides of the separator. A closing dollar in
+    // "$ f' $?" or "$.x$?" is not itself a shell parameter.
     programmingCloser.lastIndex = close;
-    return (call || /[\s;,(="'/]$/.test(content)) && programmingCloser.test(src);
+    const next = programmingCloser.test(src);
+    const selector = next && (src[close + 1] === '(' || src[close + 1] === '.');
+    const call = /^(?:\.[a-zA-Z_]\w*|\(\s*(?:"[^"]*"|'[^']*'|#[\w-]+|\w+)\s*\))/.exec(content);
+    if (call) {
+        const rest = content.slice(call[0].length);
+        if (/^(?:[.,;(]|\s+[/a-zA-Z_])/.test(rest)) {
+            return next || /\s$/.test(rest);
+        }
+        return selector && /^\s+$/.test(rest);
+    }
+    return (next && /^\w+(?:\s+|"\s+"|'\s+')$/.test(content)) || (selector && /^\w+\s*=\s*$/.test(content));
 }
 
 function matchMath(src: string, pos: number) {
