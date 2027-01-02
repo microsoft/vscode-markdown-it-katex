@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { decodeHTML, decodeHTMLAttribute } from 'entities';
+import type ParserInline from 'markdown-it/lib/parser_inline';
 import type StateCore from 'markdown-it/lib/rules_core/state_core';
 import type StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type StateInline from 'markdown-it/lib/rules_inline/state_inline';
@@ -93,9 +94,8 @@ type InlineContext = {
     next: number;
     initialTags?: string[];
     advance?: () => void;
-    hasInlineEntities?: boolean;
-    deferred?: { start: number; candidates: Map<number, { token: Token; end: number }>; literal?: HtmlContext };
-    readingLiteral?: boolean;
+    needsProtection: boolean;
+    pendingFormatting?: Token[];
 };
 const inlineContexts = new WeakMap<Token[], InlineContext>();
 
@@ -173,91 +173,99 @@ export function rememberBlockSource(state: StateBlock, token: Token) {
     }
 }
 
-function scanInline(state: StateInline, create = false) {
-    const { tokens } = state;
-    let context = inlineContexts.get(tokens);
-    if (!context && create) {
-        context = { html: new HtmlContext(), next: 0 };
-        inlineContexts.set(tokens, context);
+// Only pair formatting markers. All other rules, including math and third-party
+// plugins, run in validation mode so lookahead cannot emit references or mutate env.
+const formatParsers = new WeakMap<ParserInline, ParserInline>();
+const formattingRuns = new WeakMap<StateInline.Delimiter[], Map<number, Token[]>>();
+function resolveFormatting(state: StateInline) {
+    const { md, src } = state;
+    let parser = formatParsers.get(md.inline);
+    if (!parser) {
+        // Use the host version's delimiter rules, without installing a second markdown-it.
+        const Inline = md.inline.constructor as typeof ParserInline;
+        parser = new Inline();
+        parser.ruler.enableOnly(['emphasis', 'strikethrough']);
+        parser.ruler2.enableOnly(['balance_pairs', 'strikethrough', 'emphasis']);
+        formatParsers.set(md.inline, parser);
     }
-    if (!context || context.readingLiteral) {
-        return context;
+    const probe = new md.inline.State(src, md, state.env, []);
+    probe.pos = state.pos;
+    probe.posMax = state.posMax;
+    const markers = new Map<number, Token[]>();
+    const rules = parser.ruler.getRules('').filter(rule => md.inline.ruler.getRules('').includes(rule));
+    while (probe.pos < probe.posMax) {
+        const pos = probe.pos;
+        const first = probe.tokens.length;
+        if (rules.some(rule => rule(probe, false))) {
+            markers.set(pos, probe.tokens.slice(first));
+        } else {
+            md.inline.skipToken(probe);
+            probe.pending = ' ';
+        }
+    }
+    const enabled = md.inline.ruler2.getRules('');
+    for (const rule of parser.ruler2.getRules('')) {
+        if (enabled.includes(rule)) {
+            rule(probe);
+        }
+    }
+    return markers;
+}
+
+export function trackFormatting(state: StateInline, silent: boolean): boolean {
+    if (silent || (state.src[state.pos] !== '*' && state.src[state.pos] !== '_' && !state.src.startsWith('~~', state.pos))) {
+        return false;
+    }
+    const context = scanInline(state);
+    if (context) {
+        // Link labels have their own delimiter list and end position.
+        let run = formattingRuns.get(state.delimiters);
+        if (!run && (context.html.foreign || !context.html.protected)) {
+            run = resolveFormatting(state);
+            formattingRuns.set(state.delimiters, run);
+        }
+        context.pendingFormatting = run?.get(state.pos);
+    }
+    return false;
+}
+
+function scanInline(state: StateInline) {
+    const { tokens } = state;
+    const context = inlineContexts.get(tokens);
+    // If only entity decoding depends on HTML, wait for markdown-it to
+    // resolve formatting itself rather than looking ahead for marker pairs.
+    if (!context?.needsProtection) {
+        return;
+    }
+    if (context.pendingFormatting) {
+        for (const marker of context.pendingFormatting) {
+            context.html.trackInline(marker);
+        }
+        context.pendingFormatting = undefined;
     }
     while (context.next < tokens.length) {
-        const token = tokens[context.next++];
-        if (context.deferred) {
-            // Later code and raw-text elements still need ordinary Markdown
-            // tokenization, including delimiters that pair across a dollar.
-            if (token.type === 'html_inline' && (context.deferred.literal || protectedTag.test(token.content))) {
-                (context.deferred.literal ??= new HtmlContext()).scan(token.content);
-            }
-        } else if (token.type === 'text' && (token.content === '*' || token.content === '_' || token.content === '~~')
-            && (context.html.foreign || (!context.html.protected && (context.hasInlineEntities ??= state.src.includes('<') && state.src.includes('&'))))) {
-            // Matched delimiters can exit foreign content or close raw descendants.
-            context.deferred = { start: context.next - 1, candidates: new Map() };
-        } else {
-            context.html.trackInline(token, state.md.options.breaks);
-        }
+        context.html.trackInline(tokens[context.next++], state.md.options.breaks);
     }
     return context;
 }
 
 export function isLiteral(state: StateInline): boolean {
-    const context = scanInline(state);
-    if (context?.deferred) {
-        const literal = context.deferred.literal;
-        return !!context.readingLiteral || !!(literal?.protected && !literal.foreign);
-    }
-    return !!context?.html.protected;
+    return !!scanInline(state)?.html.protected;
 }
 
-export function pushInlineMath(state: StateInline, type: string, markup: string, content: string, end: number) {
-    const context = inlineContexts.get(state.tokens);
-    let token: Token;
-    if (context?.deferred) {
-        // Keep the literal range until Markdown-it resolves emphasis. Delimiters
-        // inside TeX must not pair with the surrounding Markdown.
-        if (state.pending) {
-            state.pushPending();
-        }
-        const start = state.tokens.length;
-        const max = state.posMax;
-        const delimiters = state.delimiters;
-        state.delimiters = [];
-        context.readingLiteral = true;
-        state.posMax = end;
-        try {
-            state.md.inline.tokenize(state);
-            if (state.delimiters.length) {
-                state.tokens_meta.push({ delimiters: state.delimiters });
-            }
-        } finally {
-            state.posMax = max;
-            state.delimiters = delimiters;
-            context.readingLiteral = false;
-        }
-        if (state.tokens.length === start) {
-            // An inline plugin can consume source without emitting a token.
-            state.push('text', '', 0);
-        }
-        token = new state.Token(type, 'math', 0);
-        context.next = state.tokens.length;
-        context.deferred.candidates.set(start, { token, end: context.next });
-    } else {
-        token = state.push(type, 'math', 0);
-        content = decodeHtmlMath(content, state);
-    }
+export function pushInlineMath(state: StateInline, type: string, markup: string, content: string) {
+    const token = state.push(type, 'math', 0);
     token.markup = markup;
     token.content = content;
+    if (content.includes('&') && state.md.options.html && !inlineContexts.has(state.tokens) && state.src.includes('<')) {
+        inlineContexts.set(state.tokens, { html: new HtmlContext(), next: 0, needsProtection: false });
+    }
     return token;
 }
 
-function decodeHtmlMath(content: string, state?: StateInline): string {
-    if (!content.includes('&') || (state && (!state.md.options.html || !scanInline(state, true)?.html.inHtml))) {
-        return content;
-    }
+function decodeHtmlMath(content: string): string {
     // HTML text mode accepts legacy references and leaves TeX escapes intact.
-    return decodeHTML(content);
+    return content.includes('&') ? decodeHTML(content) : content;
 }
 
 export function finishInline(state: StateInline): boolean {
@@ -267,22 +275,9 @@ export function finishInline(state: StateInline): boolean {
         return false;
     }
     inlineContexts.delete(tokens);
-    const { html, deferred } = context;
-    let write = deferred?.start ?? context.next;
-    for (let i = write; i < tokens.length; i++) {
-        const candidate = deferred?.candidates.get(i);
-        if (candidate && !html.protected) {
-            if (html.inHtml) {
-                candidate.token.content = decodeHtmlMath(candidate.token.content);
-            }
-            tokens[write++] = candidate.token;
-            i = candidate.end - 1;
-        } else {
-            html.trackInline(tokens[i], state.md.options.breaks);
-            tokens[write++] = tokens[i];
-        }
+    for (let i = context.next; i < tokens.length; i++) {
+        context.html.trackInline(tokens[i], state.md.options.breaks);
     }
-    tokens.length = write;
     context.advance?.();
     return true;
 }
@@ -557,7 +552,10 @@ class HtmlContext {
     private readonly protectedTags: { name: string; index: number; foreignStart: number }[] = [];
     private positions?: Map<string, number[]>;
     private barriers?: number[];
+    private scopeBarriers?: number[];
     private itemBarriers?: number[];
+    // An implicitly popped form still suppresses new forms until </form>.
+    private formIndex?: number;
     private reopen?: { tags: string[]; code: boolean };
     private paragraphScopes?: string[];
     private paragraph?: { depth: number; scopes: number };
@@ -577,6 +575,10 @@ class HtmlContext {
         if (openTags.length) {
             this.paragraphScopes = openTags.filter(tag => paragraphScope.test(tag));
             this.tables = this.paragraphScopes.filter(tag => tag === 'table').length;
+            const form = openTags.indexOf('form');
+            if (form >= 0 && !openTags.slice(0, form).includes('template')) {
+                this.formIndex = form;
+            }
         }
     }
 
@@ -618,6 +620,9 @@ class HtmlContext {
     }
 
     private indexTag(name: string, index: number) {
+        if (formattingBoundary.test(name)) {
+            (this.scopeBarriers ??= []).push(index);
+        }
         if (paragraphEnd.test(name) || specialElement.test(name)) {
             (this.barriers ??= []).push(index);
             if (name !== 'address' && name !== 'div' && name !== 'p') {
@@ -637,6 +642,12 @@ class HtmlContext {
         this.positions?.get(name)?.pop();
         while (this.openTags.at(-1) === '') {
             this.openTags.pop();
+        }
+        if (this.formIndex !== undefined && this.formIndex >= this.openTags.length) {
+            this.formIndex = -1;
+        }
+        while (this.scopeBarriers?.length && this.scopeBarriers.at(-1)! >= this.openTags.length) {
+            this.scopeBarriers.pop();
         }
         while (this.protectedTags.length && this.protectedTags[this.protectedTags.length - 1].index >= this.openTags.length) {
             this.protectedTags.pop();
@@ -665,7 +676,7 @@ class HtmlContext {
             return;
         }
         const last = this.openTags.at(-1);
-        if (last === name) {
+        if (last === name && name !== 'form') {
             this.popTag();
             return;
         }
@@ -682,12 +693,27 @@ class HtmlContext {
             this.closeTo(foreignIndex, true);
             return;
         }
-        const index = this.lastIndex(name);
-        if (index < 0 || this.lastIndex('table') > index) {
+        const form = name === 'form' && this.lastIndex('template') < 0;
+        const index = form ? this.formIndex ?? -1 : this.lastIndex(name);
+        if (form) {
+            this.formIndex = undefined;
+        }
+        if (index < 0 || (name !== 'template' && this.lastIndex('table') > index)) {
+            return;
+        }
+        // Table end tags use table scope. Ordinary scoped end tags cannot
+        // cross a cell, object, applet, marquee, caption or template.
+        if (((this.scopeBarriers?.at(-1) ?? -1) > index && !tableFrame.test(name) && !cellName.test(name) && name !== 'template' && name !== 'caption')
+            || (name === 'li' && (this.lastIndex('ul') > index || this.lastIndex('ol') > index))
+            || (name === 'p' && this.lastIndex('button') > index)) {
             return;
         }
         const barrier = (this.barriers?.at(-1) ?? -1) > index;
-        if ((name === 'form' && this.lastIndex('template') < 0) || (barrier && formatting.test(name))) {
+        if (form && last === name) {
+            this.popTag();
+            return;
+        }
+        if (form || (barrier && formatting.test(name))) {
             // Removing a form or misnested formatting does not close the
             // intervening block. Keep indices stable until descendants pop.
             this.openTags[index] = '';
@@ -806,6 +832,12 @@ class HtmlContext {
             this.scan(token.content);
             return;
         }
+        if (token.tag === 'math') {
+            if (this.inHtml) {
+                token.content = decodeHtmlMath(token.content);
+            }
+            return;
+        }
         if (!token.tag || token.hidden || (token.type === 'softbreak' && !breaks)) {
             return;
         }
@@ -832,16 +864,18 @@ class HtmlContext {
         if (token.hidden) {
             return;
         }
-        const opening = token.nesting === 1 || token.type === 'hr';
+        const code = token.type === 'fence' || token.type === 'code_block';
+        const opening = token.nesting === 1 || token.type === 'hr' || code;
+        const tag = code ? 'pre' : token.tag;
         if (this.until === bogusCommentEnd && (opening || token.nesting === -1)) {
             this.until = undefined;
             return;
         }
-        if (!this.tag && !this.until && opening && foreignBreakout.test(token.tag)) {
+        if (!this.tag && !this.until && opening && foreignBreakout.test(tag)) {
             this.exitForeign();
         }
         if (!this.protected && (opening || token.type === 'math_block')) {
-            this.closeParagraph(token.type === 'math_block' ? 'p' : token.tag);
+            this.closeParagraph(token.type === 'math_block' ? 'p' : tag);
         }
         if (!token.nesting) {
             return;
@@ -965,8 +999,22 @@ class HtmlContext {
         if (!this.tables && (cellName.test(name) || (name !== 'table' && tableFrame.test(name)) || name === 'caption')) {
             return;
         }
+        const form = name === 'form' && this.lastIndex('template') < 0;
+        if (form && this.formIndex !== undefined) {
+            return;
+        }
+        if (name === 'form' && this.tables && tableFrame.test(this.openTags.at(-1)!)) {
+            // In table mode a form is immediately popped, but retains its pointer.
+            if (form) {
+                this.formIndex = -1;
+            }
+            return;
+        }
         if ((!top || top === '#integration') && (this.openTags.length || this.paragraph)) {
             this.closeImplied(name);
+        }
+        if (form) {
+            this.formIndex = this.openTags.length;
         }
         if (name === 'plaintext') {
             // The HTML tokenizer never leaves PLAINTEXT, even for </plaintext>.
@@ -1241,7 +1289,8 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     token.content = token.content.slice(end);
                 }
                 const initialTags = context.inHtml && hasAmbiguousComparison(token.content) ? context.comparisonTags() : undefined;
-                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance });
+                const needsProtection = context.protected || protectedTag.test(token.content);
+                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance, needsProtection });
                 return;
             }
         }

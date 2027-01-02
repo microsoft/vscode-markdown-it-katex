@@ -189,7 +189,8 @@ function probeAncestors(node: DefaultTreeAdapterTypes.Node): DefaultTreeAdapterT
 		return [];
 	}
 	if ('childNodes' in node) {
-		for (const child of node.childNodes) {
+		const children = 'content' in node ? node.content.childNodes : node.childNodes;
+		for (const child of children) {
 			const ancestors = probeAncestors(child);
 			if (ancestors) {
 				if (defaultTreeAdapter.isElementNode(node) && !(node.tagName === 'p' && node.attrs.some(attr => attr.name === 'data-markdown-paragraph'))) {
@@ -249,6 +250,38 @@ test('generated inline tags exit foreign content only when rendered outside an i
 	}
 });
 
+test('generated blocks exit foreign content before the next display, except at integration points', () => {
+	const parser = mdIt({ html: true }).use(mdk, { enableLatexDelimiters: true, enableBareBlocks: true, enableFencedBlocks: true });
+	for (const [root, child, point] of [['svg', 'g', 'desc'], ['math', 'mrow', 'mi']]) {
+		for (const inner of ['', `<${child}>`, `<${point}>`]) {
+			for (const block of ['~~~\ncode\n~~~', '    code', '```js\ncode\n```', '~~~math\ny\n~~~', '---', '# heading', 'paragraph', '- item', '> quote']) {
+				const prefix = `<${root}>\n${inner}\n\n${block}\n\n`;
+				const ancestors = probeAncestors(parseFragment(plain.render(prefix + 'PROBE')));
+				assert.ok(ancestors, prefix);
+				const literal = ancestors.some(protectedAncestor);
+				for (const formula of ['$x$', '$$x$$', '\\[x\\]', '\\begin{equation}x\\end{equation}', '```math\nx\n```']) {
+					const source = prefix + formula;
+					const tokens = parser.parse(source, {});
+					const output = parser.renderer.render(tokens, parser.options, {});
+					const math = tokens.flatMap(t => t.children ?? t).filter(t => t.tag === 'math');
+					assert.equal(math.length, literal || formula.startsWith('```') ? 0 : 1, source);
+					const expected = literal ? 0 : block.startsWith('~~~math') ? 2 : 1;
+					assert.equal(output.match(/class="katex"/g)?.length ?? 0, expected, source);
+					if (literal) {
+						const text = formula.startsWith('```') ? plain.render(formula) : plain.renderInline(formula);
+						assert.ok(output.includes(text), source);
+					} else {
+						const last = output.lastIndexOf('<span class="katex">');
+						const actual = probeAncestors(parseFragment(output.slice(0, last) + 'PROBE' + output.slice(last)));
+						assert.ok(actual && !actual.some(protectedAncestor), source);
+					}
+					cases++;
+				}
+			}
+		}
+	}
+});
+
 test('generated links close raw anchors without becoming raw HTML themselves', () => {
 	for (const link of ['[link](inner)', '[link][ref]', '<https://example.com>', '[**link**](inner)']) {
 		for (const inner of ['', '<span>', '<b>']) {
@@ -262,6 +295,8 @@ test('generated links close raw anchors without becoming raw HTML themselves', (
 	checkScope('Before <span>[PROBE](inner)</span>');
 	for (const wrap of ['[LABEL](inner)', '*LABEL*', '**LABEL**', '~~LABEL~~']) {
 		checkScope(`Before ${wrap.replace('LABEL', '<span>link')} PROBE`);
+		checkScope(`Before ${wrap.replace('LABEL', '<span>link')} PROBE <code>literal</code>`);
+		checkScope(`Before <svg> ${wrap.replace('LABEL', '<span>link')} PROBE </svg>`);
 		checkScope(`Before <span>${wrap.replace('LABEL', 'link')} PROBE`);
 	}
 });
@@ -315,6 +350,32 @@ test('mismatched end tags respect intervening special elements', () => {
 	for (const tag of ['em', 'code']) {
 		checkScope(`<div><div><${tag}>one</div>\n\nparagraph\n\n</div>\n\nPROBE`);
 		checkScope(`<div><div><${tag}>one</div>\n\nparagraph\n\n</div></${tag}>\n\nPROBE`);
+	}
+});
+
+test('ancestor end tags cannot release protected descendants across HTML scope boundaries', () => {
+	const close = (tags: string) => tags.split('><').reverse().map(tag => `</${tag}>`).join('');
+	for (const outer of ['div', 'section', 'blockquote', 'button', 'ul', 'li', 'dt', 'dd', 'h2', 'article', 'span', 'form', 'pre', 'object', 'marquee', 'applet', 'code', 'em']) {
+		for (const barrier of ['object', 'applet', 'marquee', 'table><tr><td', 'table><caption', 'template', 'div', 'span', 'ol', 'ul', 'button']) {
+			for (const inner of ['pre', 'pre><span', 'code']) {
+				const start = `<div><${outer}><${barrier}><${inner}>$x$</${outer}>`;
+				checkScope(`${start} PROBE`);
+				checkScope(`${start}${close(inner)}${close(barrier)}</${outer}></div>\n\nPROBE`);
+			}
+		}
+	}
+});
+
+test('form pointers survive implicit removal and respect template and table boundaries', () => {
+	const inputs = new Set<string>();
+	for (const tag of ['', 'div', 'table', 'object', 'template', 'section']) {
+		for (const pattern of ['<form>A<form></form>B', 'A<form>B<form>', 'A<form>B</form><form>', '<form>A</form>B',
+			'<form>A</form>B</form>', '<form>A<form>B</form>', '<form>A<form></form>B</form>', 'A<form></form>B<form></form>']) {
+			inputs.add(pattern.replace('A', tag && `<${tag}>`).replace('B', tag && `</${tag}>`));
+		}
+	}
+	for (const input of inputs) {
+		checkScope(`${input}\n\nPROBE`);
 	}
 });
 
@@ -601,9 +662,12 @@ const upstream = process.env.KATEX_TEST_FIXTURES;
 if (upstream) {
 	test('HTML tree-construction seeds preserve the context of following Markdown math', () => {
 		const inputs = new Set<string>();
-		for (const name of ['adoption01', 'adoption02', 'blocks', 'inbody01', 'tables01', 'math', 'svg', 'namespace-sensitivity', 'void-in-phrasing']) {
+		for (const name of ['adoption01', 'adoption02', 'blocks', 'inbody01', 'tables01', 'math', 'svg', 'namespace-sensitivity', 'void-in-phrasing', 'template']) {
 			const data = fs.readFileSync(path.join(upstream, 'wpt', `${name}.dat`), 'utf8');
 			for (const [, input] of data.matchAll(/^#data\n([\s\S]*?)\n#errors\n/gm)) {
+				if (name === 'template' && !input.includes('<form>')) {
+					continue;
+				}
 				inputs.add(input.replace(/^<!doctype html>(?:<body>)?/i, ''));
 			}
 		}

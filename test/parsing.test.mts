@@ -478,14 +478,16 @@ test('Markdown container ends close local pre elements, not outer or raw text pr
 	}
 });
 
-test('protected HTML runs stateful inline plugins once per reference in document order', () => {
+test('stateful inline plugins see literal references once in order and never see accepted TeX', () => {
+	const calls: string[] = [];
 	for (const options of [{}, htmlOptions]) {
-		const md = mdIt({ html: true }).use(mdk, options);
+		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
 		md.inline.ruler.before('link', 'number_reference', (state, silent) => {
-			if (!state.src.startsWith('[^1]', state.pos)) {
+			if (!state.src.startsWith('[^', state.pos) || state.src[state.pos + 3] !== ']') {
 				return false;
 			}
 			if (!silent) {
+				calls.push(state.src[state.pos + 2]);
 				state.push('text', '', 0).content = `ref-${++state.env.references}`;
 			}
 			state.pos += 4;
@@ -495,6 +497,36 @@ test('protected HTML runs stateful inline plugins once per reference in document
 		const output = md.render(source, { references: 0 });
 		assert.deepEqual(output.match(/ref-\d+/g), ['ref-1', 'ref-2', 'ref-3']);
 		assert.match(output, /\$\$ref-2\$\$\n\n<p>\$y\$<\/code> ref-3/);
+
+		function check(input: string, expected: string, count: number) {
+			calls.length = 0;
+			const env = { references: 0 };
+			const tokens = md.parse(input, env).flatMap(t => t.children ?? t);
+			assert.equal(calls.join(''), expected, input);
+			assert.equal(env.references, expected.length, input);
+			assert.equal(tokens.filter(t => t.tag === 'math').length, count, input);
+			assert.deepEqual(tokens.filter(t => t.type === 'text').map(t => t.content).join('').match(/ref-\d+/g),
+				Array.from(expected, (_, i) => `ref-${i + 1}`), input);
+		}
+		const formulas = ['$[^b] &lt; y$', '$$[^b] &lt; y$$', '\n\\begin{equation}[^b] &lt; y\\end{equation}'];
+		if ('enableLatexDelimiters' in options) {
+			formulas.push('\\([^b] &lt; y\\)', '\\[[^b] &lt; y\\]');
+		}
+		for (const tag of ['', 'span', 'svg', 'math', 'code']) {
+			for (const format of ['', '*bold* ', '**bold** ', '~~strike~~ ', '*unmatched ', '_em_ ']) {
+				const literal = tag === 'code' || ((tag === 'svg' || tag === 'math') && (!format || format === '*unmatched '));
+				for (const formula of formulas) {
+					const body = format + formula;
+					const text = tag ? `<${tag}>${body}</${tag}>` : body;
+					check(`Before [^a] ${text} [^c]`, literal ? 'abc' : 'ac', literal ? 0 : 1);
+				}
+			}
+		}
+		check('Before *bold* $[^b]$ and <span>&amp;</span> [^c]', 'c', 1);
+		check('Before <span>*bold* $[^a] &lt; y$ $[^b]$</span> [^c]', 'c', 2);
+		check('Before <svg> *unmatched $[^a]$ [^b] **exit** $[^c]$ </svg> [^d]', 'abd', 1);
+		check('Before <math> *$[^a]$* [^b] </math> <code>$[^c]$</code> [^d]', 'bcd', 1);
+		check('Before <svg> [*x $[^a]$*](url) [^b] </svg>', 'b', 1);
 	}
 });
 

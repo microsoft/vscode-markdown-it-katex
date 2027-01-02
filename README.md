@@ -32,14 +32,16 @@ parse5's tokenizer modes and HTML trees to test text-only elements, escaped
 script data, split tags and end tags implied by a sibling or ancestor.
 The corpus inserts formulas between tags as well as after complete fragments,
 and checks entity decoding against the formula's ancestors in stock markdown-it
-output. It covers generated paragraphs, links, line breaks and formatting,
-foreign content, custom tag names and malformed markup.
+output. It covers generated paragraphs, code blocks, links, line breaks and
+formatting, foreign content, form and template boundaries, and malformed markup.
+Stateful inline rules check reference numbering inside and around formulas.
 Rendering tests also check the parsed DOM around bare equations so that browser
 repairs to invalid nested paragraphs are visible.
 
 [CI](.github/workflows/npm.yml) runs on pull requests and pushes to `main`.
-It tests both the locked markdown-it version and VS Code's version (14.3.3), with two additional
-checks. Set either environment variable before `npm test` to repeat that check locally:
+It runs smoke tests on markdown-it 12.3.0 and 13.0.2 and the full suite on
+the locked version and VS Code's version (14.3.3). Set either environment
+variable before `npm test` to repeat the corresponding CI check locally:
 
 - `KATEX_TEST_BASELINE`: path to `dist/index.js` in a compiled checkout of
   `main` for comparisons of dollar-delimited angles, spacing and punctuation.
@@ -199,7 +201,8 @@ and only `z` renders as math. Formulas stay literal
 in attributes, comments, SVG and MathML subtrees, `code`, `pre` and text-only
 elements such as `script`, `style`, `title`, `textarea` and `noscript`.
 Math resumes when a Markdown-generated tag, such as the `br` from a hard
-line break, takes the following text out of SVG or MathML.
+line break or the `pre` from a fenced or indented code block, takes the
+following text out of SVG or MathML.
 The obsolete `<plaintext>` element makes the rest of the input literal, even
 after `</plaintext>`. Image descriptions retain formula text instead of
 inserting typeset HTML in the `alt` attribute.

@@ -14,8 +14,9 @@
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
 - Protected dollar signs in HTML attributes, including mixed boolean and assigned attributes, tag names such as `x$foo` and inline tags following a literal dollar sign.
 - Protected nested tags split by blank lines, double-escaped script data, `noscript` content and everything after `<plaintext>`, including fenced math.
-- Fixed HTML entity decoding leaking into later Markdown formulas after mismatched or omitted end tags, nested list items, Markdown links and other Markdown containers.
-- Resumed math after raw and Markdown-generated tags that exit SVG or MathML, and fixed a crash when comparisons follow nested foreign elements split across blocks.
+- Fixed HTML entity decoding leaking into later Markdown formulas after mismatched or omitted end tags, nested forms, list items, Markdown links and other Markdown containers.
+- Resumed math after raw and Markdown-generated tags, including code blocks, that exit SVG or MathML, and fixed a crash when comparisons follow nested foreign elements split across blocks.
+- Respected HTML scope boundaries when deciding whether a mismatched end tag closes protected content.
 - Fixed unmatched displays and bare `\begin` environments in protected HTML consuming subsequent Markdown, including after split end tags and ancestor tags that close a `pre` element.
 - Handled trailing slashes on non-void HTML elements and end tags containing slashes or quoted attributes in raw HTML.
 - Preserved the source map of each raw HTML block containing math so preview markers no longer split paragraphs.

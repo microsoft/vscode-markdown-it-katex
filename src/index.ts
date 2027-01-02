@@ -8,7 +8,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, hasHtml, isLiteral, protectedFences, pushInlineMath, rememberBlockSource } from './html';
+import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, hasHtml, isLiteral, protectedFences, pushInlineMath, rememberBlockSource, trackFormatting } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -121,7 +121,7 @@ function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolea
         return false;
     }
     if (!silent) {
-        pushInlineMath(state, match.display ? 'math_inline_block' : 'math_inline', match.markup, match.content, match.end);
+        pushInlineMath(state, match.display ? 'math_inline_block' : 'math_inline', match.markup, match.content);
     }
     state.pos = match.end;
     return true;
@@ -376,7 +376,7 @@ function inlineBareBlock(state: StateInline, silent: boolean): boolean {
         return false;
     }
     if (!silent) {
-        const token = pushInlineMath(state, 'math_inline_bare_block', state.src.slice(state.pos, start), state.src.slice(start, close), close);
+        const token = pushInlineMath(state, 'math_inline_bare_block', state.src.slice(state.pos, start), state.src.slice(start, close));
         token.block = true;
     }
     state.pos = close;
@@ -450,8 +450,8 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
     });
 
     md.core.ruler.before('inline', 'math_in_html', state => handleMathInHtml(state, options, matchMath));
-    // Resolve generated formatting after delimiter pairing but before text tokens merge.
-    md.inline.ruler2.before('fragments_join', 'math_end_inline', finishInline);
+    md.inline.ruler.before('strikethrough', 'math_formatting', trackFormatting);
+    md.inline.ruler2.after('emphasis', 'math_end_inline', finishInline);
     // #endregion
 
     // #region Rendering
