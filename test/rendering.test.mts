@@ -313,9 +313,38 @@ test('bare continuations keep complete commands and leave incomplete arguments t
 		assert.equal(bare.render(`${tex} *then* $y$`), `<p>${embedded(tex)} <em>then</em> ${typeset('y')}</p>\n`);
 	}
 	for (const command of ['\\operatorname', '\\operatorname*', '\\operatorname*{rank', '\\verb', '\\verb|x', '\\verb|x\nnext|',
-		'\\xrightarrow[b] after', '\\stackrel{a} after', '\\cfrac1 after', '\\cfrac[l]{1}']) {
+		'\\xrightarrow[b] after', '\\stackrel{a} after', '\\cfrac1 after', '\\cfrac[l]{1}', '\\alpha\\overline',
+		'\\textcolor{red}x\\frac{1}', '\\overline{x%}', '\\sqrt[{x]', '\\rule[1em]{2em}', '\\rule{1em}x',
+		'\\genfrac{(}{)}{0pt}{}after', '\\genfrac{(}{)}0pt{}xy', '\\textcolor{red}after', '\\sqrt xy']) {
 		const suffix = ` + ${command}\nNext $y$`;
 		assert.equal(bare.render(matrix + suffix), md.render(`MATRIX${suffix}`).replace('MATRIX', () => embedded(matrix)), command);
+	}
+});
+
+test('bare commands require all their arguments before extending a display', () => {
+	const matrix = '\\begin{bmatrix}1\\end{bmatrix}';
+	const commands = [
+		['\\overline', '{xy}'], ['\\underline', ' x'], ['\\widehat', '{x}'], ['\\underbrace', '{a+b}'],
+		['\\boxed', '{x}'], ['\\cancel', '{x}'], ['\\phantom', '{x}'], ['\\textbf', '{word}'], ['\\bm', '{x}'],
+		['\\textcolor', '{red}', 'xy'], ['\\colorbox', '{blue}', 'xy'], ['\\fcolorbox', '{red}', '{blue}', 'xy'],
+		['\\mathchoice', '{1}', '{2}', '{3}', '{4}'], ['\\genfrac', '{(}', '{)}', '{0pt}', '{}', '{1}', '{2}'],
+		['\\xleftrightarrow[b]', '{a}'], ['\\rule[1em]', '{2em}', '{3em}'], ['\\raisebox', '{1em}', '{x}'],
+		['\\sqrt[{]}]', '{x}'], ['\\textcolor', '{red}', '{\\overline{x}}'], ['\\frac', ' x', 'y'],
+	];
+	checkBareEnvironments([...commands.map(parts => parts.join('')), '\\textcolor{red} x', '\\textcolor{red}xy^2',
+		'\\textcolor{red}\\alpha', '\\color{red}xy', '\\mathchoice1234', '\\cfrac[l]xy', '\\sqrt\\frac12',
+		'\\genfrac(){}{}xy', '\\genfrac\\langle\\rangle{0pt}0xy', '\\rule1em2em', '\\kern1em x']
+		.map(command => `${matrix} + ${command}`));
+	for (const parts of commands) {
+		for (let i = 1; i < parts.length; i++) {
+			const suffix = ` + ${parts.slice(0, i).join('')}`;
+			for (const tail of ['', ' after $z$', '\nNext $z$']) {
+				const expected = md.render(`MATRIX${suffix}${tail}`).replace('MATRIX', () => embedded(matrix));
+				assert.equal(bare.render(matrix + suffix + tail), expected, suffix + tail);
+			}
+		}
+		const tex = `${matrix} + ${parts.join('')}`;
+		assert.equal(bare.render(`${tex} after $z$`), `<p>${embedded(tex)} after ${typeset('z')}</p>\n`, tex);
 	}
 });
 

@@ -173,6 +173,19 @@ test('comparison lookahead does not reclassify unchanged ancestors as wrappers a
 	}
 });
 
+test('only the last comparison after repeated reference links can own the final anchor', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const gap of [' ', '\n\n']) {
+		function visits(count: number) {
+			const source = `Before <a href="outer">${'[link][ref] $x<a>y$ '.repeat(count)}${gap}end</a>\n\n[ref]: inner`;
+			return tagVisits(t, md, source, 'a', Array(count - 1).fill('x<a>y'));
+		}
+		const small = visits(8);
+		const large = visits(32);
+		assert.ok(large <= 6 * small, `4x links: ${small} to ${large} tag visits`);
+	}
+});
+
 test('reconstructing unclosed formatting across paragraphs scales with input length', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	for (const prefix of ['', '- ', '# ', '> ']) {
@@ -800,6 +813,9 @@ test('stateful inline plugins see literal references once in order and never see
 		check('Before <svg> *unmatched $[^a]$ [^b] **exit** $[^c]$ </svg> [^d]', 'abd', 1);
 		check('Before <math> *$[^a]$* [^b] </math> <code>$[^c]$</code> [^d]', 'bcd', 1);
 		check('Before <svg> [*x $[^a]$*](url) [^b] </svg>', 'b', 1);
+		for (const gap of [' ', '\n\n']) {
+			check(`Before <a href="outer">[^a] [link](inner) $x<a>y$${gap}end</a> [^b] $[^c]$`, 'ab', 1);
+		}
 	}
 });
 

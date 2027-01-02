@@ -341,6 +341,29 @@ test('generated blocks exit foreign content before the next display, except at i
 	}
 });
 
+test('paragraph boundaries still apply when code or pre suppresses math', () => {
+	for (const parser of [md, mdIt({ html: true }).use(mdk)]) {
+		const check = (source: string) => checkScope(source, false, plain, parser);
+		for (const tag of ['code', 'pre']) {
+			for (const prefix of ['<p>', '<p><b>', '<pre><p>', '<p><button>', '<p><object>']) {
+				const start = `${prefix}<${tag}>x`;
+				for (const block of ['', '# heading', '- item', '> quote', '---', '~~~\ncode\n~~~']) {
+					check(`${start}\n\n${block}\n\n</${tag}> PROBE`);
+				}
+				for (const block of ['div', 'p', 'h3', 'section', 'blockquote', 'pre']) {
+					check(`Before ${start}<${block}></${tag}>text</${block}> PROBE`);
+				}
+			}
+			check(`Before <button><${tag}>x<button></${tag}>text</button> PROBE`);
+			check(`<h2><${tag}>x\n\n# heading\n\n</${tag}> PROBE`);
+		}
+		check('<h2>one\n\n# two\n\nPROBE');
+		for (const tag of ['textarea', 'script', 'style']) {
+			check(`<p><${tag}>x\n\n<div>\n\n</${tag}> PROBE`);
+		}
+	}
+});
+
 test('generated links close raw anchors without becoming raw HTML themselves', () => {
 	for (const link of ['[link](inner)', '[link][ref]', '<https://example.com>', '[**link**](inner)']) {
 		for (const inner of ['', '<span>', '<b>']) {
@@ -607,10 +630,42 @@ test('declarations and processing instructions end at the first angle outside fo
 			checkScope(`<div><${tag}><![CDATA[> <p>$x$${gap}]]></${tag}> PROBE</div>`);
 		}
 		checkScope(`<div><${tag}><?note> <p>PROBE</p></${tag}></div>`);
+		checkScope(`<div><${tag}><![cDaTa[> <p>PROBE</p></${tag}></div>`);
+	}
+	const defaults = mdIt({ html: true }).use(mdk);
+	for (const name of ['[CDATA[', '[cdata[', '[CdaTA[', 'doctype x', 'DOCTYPE html SYSTEM "x', 'unknown']) {
+		for (const end of ['>', '', '>">']) {
+			for (const block of ['', '# title\n\n', '> quote\n\n']) {
+				const template = `<div></div><!${name}${end}\n\n${block}PROBE`;
+				checkScope(template);
+				checkScope(template, false, plain, defaults);
+			}
+		}
+		checkScope(`<p>raw<!${name}\n\nPROBE`);
+		checkScope(`<p>raw<!${name}\n\nfirst\n\nPROBE`);
 	}
 	for (const markup of ['<?note>', '<![CDATA[>', '<!unknown>']) {
 		const source = `<div>${markup} $x$</div>\n\n$y$`;
 		assert.equal(md.render(source), plain.render(source.replace('$x$', 'MATH(x)').replace('$y$', 'MATH(y)')));
+	}
+});
+
+test('only exact CDATA at the current foreign element hides apparent end tags', () => {
+	// Chromium recognizes CDATA directly at integration points, unlike parse5.
+	for (const [root, point] of [['svg', 'desc'], ['svg', 'title'], ['svg', 'foreignObject'], ['math', 'mi'], ['math', 'annotation-xml encoding="text/html"']]) {
+		const start = `<div><${root}><${point}>`;
+		const end = `</${point.split(' ')[0]}></${root}>`;
+		for (const gap of ['', '\n\n']) {
+			for (const [prefix, closer, literal] of [
+				['<![CDATA[', end, true], ['<p>x</p><![CDATA[', end, true],
+				['<![cdata[', end, false], ['<p><![CDATA[', `</p>${end}`, false]
+			] as const) {
+				const source = `${start}${prefix}a>${closer}${gap}$x$]]>${end}</div>\n\n$z$`;
+				const tokens = md.parse(source, {}).flatMap(t => t.children ?? t);
+				assert.deepEqual(tokens.filter(t => t.tag === 'math').map(t => t.content), literal ? ['z'] : ['x', 'z'], source);
+				cases++;
+			}
+		}
 	}
 });
 
@@ -778,9 +833,9 @@ test('punctuation next to a formula does not turn it or the next formula into pr
 				cases++;
 			}
 		}
-		for (const expr of ['(2)(3)', '(a) / (b)', '(x)(y)(z)', '(a) / (b+c)']) {
+		for (const expr of ['(2)(3)', '(a) / (b)', '(x)(y)(z)', '(a) / (b+c)', '(x) y', '(x), y', '(x), (y)', '(x) / y', '(x) y^2', '(x),y', '(u) xy']) {
 			const tex = left + expr + right;
-			for (const suffix of ['?', '#section', '@user', '!']) {
+			for (const suffix of ['?', '#section', '@user', '!', '(word)', '.foo']) {
 				const source = `What is $${tex}$${suffix} Next $ y $.`;
 				assert.equal(md.render(source), `<p>What is MATH(${tex})${suffix} Next MATH( y ).</p>\n`, source);
 				cases++;
@@ -789,10 +844,24 @@ test('punctuation next to a formula does not turn it or the next formula into pr
 	}
 });
 
+test('padding around products and tuples cannot move a delimiter into the following formula', () => {
+	for (const expr of ['(x) y', '(x), y', '(x), (y)', '(x) / y', '(x) y^2', '(2) a+b']) {
+		for (const pad of [' ', '\t']) {
+			for (const template of ['Before PROBE.', '<div>PROBE</div>', '| formula |\n| --- |\n| PROBE |', '[PROBE](url)']) {
+				const tex = expr + pad;
+				const source = template.replace('PROBE', `$${tex}$ then $ z $`);
+				assert.equal(md.render(source), plain.render(template.replace('PROBE', `MATH(${tex}) then MATH( z )`)), source);
+				cases++;
+			}
+		}
+	}
+});
+
 test('shell and jQuery dollars cannot steal the opener of nearby math', () => {
 	const calls = ['$.ajax', '$.get', '$(this)', '$("#id")', '$(document)', '$( element )'];
-	const examples = ['echo $HOME $?', 'echo $1 $@', 'echo $1 $#', 'var $node = $( element );', 'var $node = $.ajax;',
-		'$.get $.ajax', '$("x") $(word)', '$(x) $(word)'];
+	const examples = [...calls, 'echo $HOME $?', 'echo $1 $@', 'echo $1 $#', 'var $node = $( element );', 'var $node = $.ajax;',
+		'$.get $.ajax', '$("x") $(word)', '$(x) $(word)', '$(this).hide(); $("#id").show()', '$(document).ready($.noop)',
+		'$(x).foo', '$(x);', '$(x) and $(word)', '$(x) / $(y)', '$(this) + $(that)', '$(a) / $(b) / $(c)'];
 	for (const first of calls) {
 		for (const last of calls) {
 			for (const gap of [', ', '; ', ' / ']) {

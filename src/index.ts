@@ -45,6 +45,7 @@ function findClosing(src: string, start: number, open: string, close: string): n
 // A selector or shell parameter can also be mistaken for the closing dollar
 // in "var $node = $(this)" or "echo $1 $#". Keep punctuation after $x$ valid.
 const programmingCloser = /\$(?:\.[a-zA-Z_]|\(\s*(?:["'#]|\w+\s*\))|[#?@])/y;
+const programmingCall = /^(?:\.[a-zA-Z_]\w*|\(\s*(?:"[^"]*"|'[^']*'|#[\w-]+|\w+)\s*\))/;
 
 function programmingDollars(src: string, content: string, close: number): boolean {
     if (content.startsWith('#') || (/^[?@]\s/.test(content) && /\s$/.test(content))) {
@@ -58,14 +59,28 @@ function programmingDollars(src: string, content: string, close: number): boolea
     programmingCloser.lastIndex = close;
     const next = programmingCloser.test(src);
     const selector = next && (src[close + 1] === '(' || src[close + 1] === '.');
-    const call = /^(?:\.[a-zA-Z_]\w*|\(\s*(?:"[^"]*"|'[^']*'|#[\w-]+|\w+)\s*\))/.exec(content);
+    const call = programmingCall.exec(content);
     if (call) {
         const rest = content.slice(call[0].length);
-        if (/^(?:[.,;(]|\s+[/a-zA-Z_])/.test(rest)) {
-            const groups = /^(?:\(|\s+\/\s*\()/.test(rest) && /\)\s*$/.test(rest);
-            return selector || (!groups && /\s$/.test(rest));
+        if (selector && /^(?:[\s,;+*/=-]+|\s+(?:and|or)\s+)$/.test(rest)) {
+            return true;
         }
-        return selector && /^\s+$/.test(rest);
+        if (/^(?:\.[a-zA-Z_]|;)/.test(rest) || (content[0] === '.' && /^[()]/.test(rest))) {
+            return selector || /\s$/.test(rest);
+        }
+        if (!/\s$/.test(rest)) {
+            return false;
+        }
+        // A selector followed by prose can precede a separate padded
+        // formula. Don't treat single variables in a product as prose.
+        if (/^(?:\.\w{2}|\(\s*(?:["'#]|\w{2}))/.test(content) && /^\s+[a-zA-Z_]{2}/.test(rest)
+            && /\s/.test(src[close + 1]) && src.includes('$', close + 1)) {
+            return true;
+        }
+        // The second call of a pair can itself look like a math opener.
+        const open = close - content.length - 1;
+        const previous = src.lastIndexOf('$', open - 1);
+        return previous >= 0 && programmingCall.test(src.slice(previous + 1, open));
     }
     return (next && /^\w+(?:\s+|"\s+"|'\s+')$/.test(content)) || (selector && /^\w+\s*=\s*$/.test(content));
 }
@@ -332,16 +347,41 @@ function indexEnvironments(src: string, block: boolean) {
 }
 
 const operator = /[ \t]*(?:[_^+=-]|\\(?:cdot|times|pm|mp|div|otimes)(?![a-zA-Z])|(?=\\begin))[ \t]*/y;
-const operand = /[ \t]*(\\[a-zA-Z]+|[a-zA-Z](?![a-zA-Z])|\d+(?:\.\d+)?(?!\d|[a-zA-Z]{2})|[{(])/y;
+const operand = /[ \t]*(\\[a-zA-Z]+|[a-zA-Z]+|\d+(?:\.\d+)?(?!\d|[a-zA-Z]{2})|[{(])/y;
+const delimiter = /[ \t]*(\\[a-zA-Z]+|\\[{}|]|[{()[\]|.<>])/y;
+const dimension = /[ \t]*(\{|[+-]?(?:\d+(?:\.\d*)?|\.\d+)[ \t]*(?:bp|cc|cm|dd|em|ex|in|mm|mu|pc|pt|px|sp))/y;
+const braced = /[ \t]*(\{)/y;
+const fractionStyle = /[ \t]*([0-3{])/y;
 const optionalArgument = /[ \t]*\[/y;
 const star = /[ \t]*\*/y;
 const lineEnd = /([.,;:]?)[ \t]*(%[^\n]*)?(?=\n|$)/y;
+
+// Required arguments and leading modifiers for common KaTeX continuations.
+// Symbols and custom commands can still be followed by explicit groups.
+const commandSignatures = [
+    [/^\\operatorname$/, [operand], star],
+    [/^\\hspace$/, [dimension], star],
+    [/^\\(?:m?kern|[hm]skip)$/, [dimension]],
+    [/^\\rule$/, [dimension, dimension], optionalArgument],
+    [/^\\raisebox$/, [dimension, operand]],
+    [/^\\cfrac$/, [operand, operand], optionalArgument],
+    [/^\\(?:sqrt|smash|includegraphics)$/, [operand], optionalArgument],
+    [/^\\x(?:[a-zA-Z]+arrows?|mapsto|[a-z]+harpoon(?:up|down|s)|longequal|tofrom|[a-z]+equilibrium)$/, [operand], optionalArgument],
+    [/^\\(?:[dt]?(?:frac|binom)|overset|underset|stackrel|textcolor|colorbox|href|html(?:Class|Id|Style|Data))$/, [operand, operand]],
+    [/^\\fcolorbox$/, [operand, operand, operand]],
+    [/^\\mathchoice$/, [operand, operand, operand, operand]],
+    [/^\\genfrac$/, [delimiter, delimiter, braced, fractionStyle, operand, operand]],
+    [/^\\(?:math[a-z]+|text(?:rm|sf|tt|normal|bf|md|it|up)?|emph|Bbb|bold|frak|boldsymbol|bm|pmb|color|url|operatornamewithlimits)$/, [operand]],
+    [/^\\(?:acute|grave|d{1,4}ot|tilde|bar|breve|check|hat|vec|mathring|wide(?:check|hat|tilde)|utilde|Overrightarrow)$/, [operand]],
+    [/^\\(?:over|under)(?:line|brace|bracket|group|linesegment|(?:left|right|leftright)arrow|(?:left|right)harpoon)$/, [operand]],
+    [/^\\(?:[hv]?phantom|[bx]?cancel|boxed|[fh]box|reflectbox|sout|angl|phase|vcenter|[crl]lap|underbar|substack|[Bb]ra|[Kk]et|[Bb]raket|pmod|pod|left|[bB]igg?[lrm]?)$/, [operand]],
+] as const;
 
 function groupEnd(src: string, pos: number, open: string, close: string) {
     let depth = 1;
     while (depth) {
         const ch = src[pos++];
-        if (!ch || ch === '\n' || ch === '$') {
+        if (!ch || ch === '\n' || ch === '$' || ch === '%') {
             return;
         }
         if (ch === '\\') {
@@ -353,6 +393,12 @@ function groupEnd(src: string, pos: number, open: string, close: string) {
             if (src[pos++] === '\n') {
                 return;
             }
+        } else if (ch === '{' && open !== '{') {
+            const end = groupEnd(src, pos, '{', '}');
+            if (!end) {
+                return;
+            }
+            pos = end;
         } else if (ch === open) {
             depth++;
         } else if (ch === close) {
@@ -365,14 +411,28 @@ function groupEnd(src: string, pos: number, open: string, close: string) {
 // An unbraced TeX argument can be a single token: \frac12, \sqrt x.
 // Reject the whole continuation if it would leave a command incomplete.
 function operandEnd(src: string, pos: number, ends: Map<number, number>): number | undefined {
-    let required = 1;
+    const start = pos;
+    const pending = [operand];
     while (pos < src.length) {
-        operand.lastIndex = pos;
-        const atom = operand.exec(src)?.[1];
-        if (!atom || atom === '\\end' || (!required && atom === '(' && src[pos] !== '(')) {
+        const pattern = pending.at(-1) ?? operand;
+        pattern.lastIndex = pos;
+        const atom = pattern.exec(src)?.[1];
+        if (!atom || atom === '\\end' || (!pending.length && atom === '(' && src[pos] !== '(')) {
             break;
         }
-        let next: number | undefined = operand.lastIndex;
+        let next: number | undefined = pattern.lastIndex;
+        if (pattern === operand && /^[a-zA-Z0-9]/.test(atom)) {
+            // A run of letters can fill the remaining slots (\frac xy), or
+            // be a directly attached product (\textcolor{red}xy), not prose.
+            const product = pos > start && next === pos + 2 && atom.length === 2;
+            if (atom.length > 1 && /^[a-zA-Z]/.test(atom) && !product && atom.length !== pending.length) {
+                break;
+            }
+            pending.length = Math.max(0, pending.length - atom.length);
+            pos = next;
+            continue;
+        }
+        pending.pop();
         if (atom === '\\begin') {
             next = ends.get(next - atom.length);
         } else if (atom === '\\verb') {
@@ -381,31 +441,29 @@ function operandEnd(src: string, pos: number, ends: Map<number, number>): number
                 return;
             }
             next = verbatim.lastIndex;
-        } else if (atom === '{' || atom === '(') {
+        } else if (atom === '{' || (pattern === operand && atom === '(')) {
             next = groupEnd(src, next, atom, atom === '{' ? '}' : ')');
-        } else if (atom === '\\operatorname' || atom === '\\hspace') {
-            star.lastIndex = next;
-            if (star.test(src)) {
-                next = star.lastIndex;
-            }
-        } else if (/^\\(?:sqrt|smash|cfrac|x(?:left|right)arrow)$/.test(atom)) {
-            optionalArgument.lastIndex = next;
-            if (optionalArgument.test(src)) {
-                next = groupEnd(src, optionalArgument.lastIndex, '[', ']');
+        } else if (pattern === operand && atom[0] === '\\') {
+            const signature = commandSignatures.find(([pattern]) => pattern.test(atom));
+            if (signature) {
+                const [, args, modifier] = signature;
+                for (let i = args.length - 1; i >= 0; i--) {
+                    pending.push(args[i]);
+                }
+                if (modifier) {
+                    modifier.lastIndex = next;
+                    if (modifier.test(src)) {
+                        next = modifier === star ? modifier.lastIndex : groupEnd(src, modifier.lastIndex, '[', ']');
+                    }
+                }
             }
         }
         if (!next) {
             return;
         }
-        required = Math.max(0, required - (/^\d/.test(atom) ? atom.length : 1));
-        if (/^\\(?:[dt]?(?:frac|binom)|cfrac|overset|underset|stackrel)$/.test(atom)) {
-            required += 2;
-        } else if (/^\\(?:sqrt|smash|x(?:left|right)arrow|operatorname|hspace|math[a-z]+|text|left|vec|hat|bar)$/.test(atom)) {
-            required++;
-        }
         pos = next;
     }
-    return required ? undefined : pos;
+    return pending.length ? undefined : pos;
 }
 
 function environmentEnd(state: StateBlock | StateInline, start: number) {

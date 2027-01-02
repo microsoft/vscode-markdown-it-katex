@@ -59,7 +59,7 @@ const blockOpener = new RegExp(`(?<=^[ \\t]*)<${rawName.source}(?=\\s)`);
 const splitOpener = new RegExp(`<${rawName.source}` + /(?=(?:\s+[\w.:@\[\]-]+)*\s*\n$)/.source);
 const attributeContinuation = new RegExp(`^${rawAttributes.source}`);
 const markup = new RegExp([
-    /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
+    /<!--|<[!?]/.source, tag.source, blockOpener.source,
     `${protectedTag.source}(?=${rawAttributes.source})`,
     `(?<=\\n[ \\t]*)${assignedTag.source}`,
     `(${assignedTag.source})`,
@@ -316,17 +316,20 @@ const htmlNames = [
     'samp|script|search|section|select|selectedcontent|slot|small|spacer|span|strike|strong|style|sub|summary|sup|svg',
     'table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|tt|ul|var|video|xmp',
 ].join('|');
-const angle = new RegExp(`<(?!(?:${htmlNames})[ \\t]*>)[a-z][a-z0-9]*[ \\t]*>`, 'i');
-const angleCloser = new RegExp(`</(?!(?:${htmlNames})${tagBoundary.source})([a-z][a-z0-9]*)(?=${tagBoundary.source})`, 'i');
+// Single variables and numbers separated by minus signs can spell a
+// custom element name. Give a matching end tag priority, as for <x>.
+const angleOperand = /(?:[a-z][a-z0-9]*|[a-z]\d*(?:-(?:\d*[a-z]\d*|\d+))+)/;
+const angle = new RegExp(`<(?!(?:${htmlNames})[ \\t]*>)${angleOperand.source}[ \\t]*>`, 'i');
+const angleCloser = new RegExp(`</(?!(?:${htmlNames})${tagBoundary.source})(${angleOperand.source})(?=${tagBoundary.source})`, 'i');
 const angleClosers = new RegExp(angleCloser, 'ig');
 const angles = new RegExp(angle, 'ig');
 const angleAt = new RegExp(angle, 'iy');
 // These are valid tokenizer names too, but in a formula prefer operands
 // with subscripts, operators or TeX commands over an attribute-free tag.
-const operand = /<[a-z][a-z0-9]*[_+^\\=()*{}][^\t\n\f\r /<>]*[ \t]*>/;
+const operand = new RegExp(`<${angleOperand.source}` + /[_+^\\=()*{}][^\t\n\f\r /<>]*[ \t]*>/.source);
 const operandAt = new RegExp(operand, 'iy');
 const inlineMarkup = /<(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/;
-const inlineLookahead = new RegExp(/\\[\\`<]|`|<!--|<!\[CDATA\[|<[!?]/.source + `|(?=${inlineMarkup.source})` + /<\/?[a-z][a-z0-9-]*/.source, 'gi');
+const inlineLookahead = new RegExp(`<!--|<[!?]|(?=${inlineMarkup.source})` + /<\/?[a-z][a-z0-9-]*/.source, 'gi');
 const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
 const markdownBoundary = /`|^\]|\]\(|\[$/;
 const inlineMarkupAt = new RegExp(inlineMarkup, 'iy');
@@ -391,7 +394,13 @@ class AnglePairs {
     readonly html: HtmlContext;
 
     constructor(outer?: TagStack) {
-        this.html = new HtmlContext(tag => {
+        this.html = new HtmlContext((tag, generated) => {
+            if (tag === 'a' || generated) {
+                // A new anchor closes any earlier anchor. The end of a link
+                // label also consumes any anchor opened within that label.
+                this.pending.delete('a');
+                return;
+            }
             if (tag[0] !== '/' || this.html.hasOpen(tag.slice(1))) {
                 return;
             }
@@ -430,72 +439,63 @@ class AnglePairs {
     }
 }
 
-// Both block lookahead and angle pairing see the label of a link, but
-// skip code, images, destinations and titles. Preserve offsets when masking.
-function walkInline(inline: StateInline, html?: HtmlContext, formula?: (pos: number, end: number) => void): string {
+// Visit generated links in source order, including the visible contents of
+// their labels, without emitting tokens or visiting image alt text and titles.
+function walkInline(inline: StateInline, html: HtmlContext, formula?: (pos: number, end: number) => void) {
     const { src, md } = inline;
-    if (!html && !src.includes('`') && !src.includes('](') && !src.includes('][') && !(inline.env?.references && src.includes('!['))) {
-        return src;
-    }
-    if (html) {
-        // Even silent math must leave literal HTML visible to the probe.
-        inlineContexts.set(inline.tokens, { html, next: 0, needsProtection: true, pairing: !!formula });
-    }
-    let result = '';
-    let offset = 0;
+    inlineContexts.set(inline.tokens, { html, next: 0, needsProtection: true, pairing: !!formula });
     let labelEnd = -1;
     let linkEnd = -1;
     let markers: Map<number, Token[]> | undefined;
     while (inline.pos < src.length) {
         const start = inline.pos;
         if (start === labelEnd) {
+            html.trackInlineTag('a', -1);
             inline.pos = linkEnd;
             inline.posMax = src.length;
-        } else {
-            if (html?.foreign && /[*_~]/.test(src[start])) {
-                markers ??= resolveFormatting(inline);
-                for (const marker of markers.get(start) ?? []) {
-                    html.trackInline(marker);
-                }
-            }
-            md.inline.skipToken(inline);
-            if (html?.foreign) {
-                const code = src[start] === '`' && inline.pos > start + 1 && /[^`]/.test(src.slice(start, inline.pos));
-                const image = src.startsWith('![', start) && inline.pos > start + 1;
-                const br = (src[start] === '\n' && (md.options.breaks || src.slice(start - 2, start) === '  '))
-                    || src.startsWith('\\\n', start);
-                if (code || image || br) {
-                    html.exitForeign();
-                }
-            }
-            if (inline.pos === start + 1) {
-                continue;
-            }
-            if (src[start] === '[') {
-                const end = md.helpers.parseLinkLabel(inline, start, true);
-                if (end > start && end < inline.pos) {
-                    labelEnd = end;
-                    linkEnd = inline.pos;
-                    inline.pos = start + 1;
-                    inline.posMax = end;
-                }
-                continue;
-            }
-            if (html && src[start] === '<') {
-                html.scan(src.slice(start, inline.pos));
-            } else if (formula && !html?.protected && (src[start] === '$' || src[start] === '\\')) {
-                formula(start, inline.pos);
-            }
-            if (src[start] !== '`' && !src.startsWith('![', start)) {
-                continue;
+            continue;
+        }
+        if (html.foreign && /[*_~]/.test(src[start])) {
+            markers ??= resolveFormatting(inline);
+            for (const marker of markers.get(start) ?? []) {
+                html.trackInline(marker);
             }
         }
-        if (!html) {
-            result += src.slice(offset, start) + ' '.repeat(inline.pos - start);
-            offset = inline.pos;
+        md.inline.skipToken(inline);
+        if (html.foreign) {
+            const code = src[start] === '`' && inline.pos > start + 1 && /[^`]/.test(src.slice(start, inline.pos));
+            const image = src.startsWith('![', start) && inline.pos > start + 1;
+            const br = (src[start] === '\n' && (md.options.breaks || src.slice(start - 2, start) === '  '))
+                || src.startsWith('\\\n', start);
+            if (code || image || br) {
+                html.exitForeign();
+            }
+        }
+        if (inline.pos === start + 1) {
+            continue;
+        }
+        if (src[start] === '[') {
+            const end = md.helpers.parseLinkLabel(inline, start, true);
+            if (end > start && end < inline.pos && (end + 1 < inline.pos || inline.env?.references?.[md.utils.normalizeReference(src.slice(start + 1, end))])) {
+                html.trackInlineTag('a', 1);
+                labelEnd = end;
+                linkEnd = inline.pos;
+                inline.pos = start + 1;
+                inline.posMax = end;
+            }
+        } else if (src[start] === '<') {
+            // A consumed angle token that isn't HTML is an autolink.
+            inlineMarkupAt.lastIndex = start;
+            if (inlineMarkupAt.test(src)) {
+                html.scan(src.slice(start, inline.pos));
+            } else {
+                html.trackInlineTag('a', 1);
+                html.trackInlineTag('a', -1);
+            }
+        } else if (formula && !html.protected && (src[start] === '$' || src[start] === '\\')) {
+            formula(start, inline.pos);
         }
     }
-    return result + src.slice(offset);
 }
 
 const laterPairs = new WeakMap<Token | Token[], Set<number>>();
@@ -524,7 +524,7 @@ function pairParagraphs(state: StateCore, matchMath: MatchMath, options?: Markdo
                     return end;
                 }
             });
-        } else if (token.type === 'inline' && token.children && src.includes('<')) {
+        } else if (token.type === 'inline' && token.children && (src.includes('<') || src.includes('['))) {
             const inline = new state.md.inline.State(src, state.md, state.env, []);
             const paired = new Set<number>();
             laterPairs.set(token.children, paired);
@@ -603,8 +603,8 @@ class TagPairs {
         return true;
     }
 
-    formulaEnd(start: number, index: number, src = this.src): number {
-        const { candidates, options } = this;
+    formulaEnd(start: number, index: number): number {
+        const { candidates, options, src } = this;
         // Only look for openers before the angle, but allow their closers to follow it.
         const prefix = src.slice(0, index);
         candidates.lastIndex = start;
@@ -634,7 +634,8 @@ class TagPairs {
         // Index once, even for a paragraph with many distinct operands.
         if (!this.closers) {
             this.closers = new Set();
-            const pattern = this.options ? /<\/([a-z][a-z0-9]*)(?=[\t\n\f\r />])/gi : /<\/([a-z][a-z0-9]*)\s*>/gi;
+            const pattern = this.options ? angleClosers : /<\/([a-z][a-z0-9-]*)\s*>/gi;
+            pattern.lastIndex = 0;
             for (const match of this.src.matchAll(pattern)) {
                 this.closers.add(match[1].toLowerCase());
             }
@@ -663,20 +664,30 @@ class TagPairs {
         // Start from the same initial context in both passes, including the label.
         const outer = context instanceof HtmlContext ? context.comparisonTags() : inlineContexts.get(context.tokens)?.initialTags;
         const candidates = new AnglePairs(outer);
-        const inline = context instanceof HtmlContext ? undefined : new context.md.inline.State(src, context.md, context.env, []);
         this.paired = paired;
-        if (inline) {
+        // Without escapes, code, links or autolinks, scan tag boundaries
+        // directly rather than invoking every inline rule a second time.
+        const raw = context instanceof HtmlContext;
+        if (raw || !/[\\`[:@]/.test(src)) {
+            candidates.html.scan(src, {
+                inline: !raw,
+                angle: (start, pos) => {
+                    const limit = pos === index ? end : this.formulaEnd(start, pos);
+                    candidates.add(src, pos, limit, paired);
+                    return limit;
+                }
+            }, raw ? index : 0);
+        } else {
             // Silent link-label parsing can itself encounter math in this run.
+            const inline = new context.md.inline.State(src, context.md, context.env, []);
             inlinePairs.set(inline, this);
+            walkInline(inline, candidates.html, (pos, limit) => {
+                const first = src.slice(pos, limit).indexOf('<');
+                if (first >= 0) {
+                    candidates.add(src, pos + first, limit, paired);
+                }
+            });
         }
-        const visible = inline ? walkInline(inline) : src;
-        candidates.html.scan(visible, {
-            angle: (start, pos) => {
-                const limit = pos === index ? end : this.formulaEnd(start, pos, visible);
-                candidates.add(visible, pos, limit, paired);
-                return limit;
-            }
-        }, inline, inline ? 0 : index);
         return paired.has(end);
     }
 }
@@ -843,7 +854,7 @@ class HtmlContext {
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
     constructor(
-        private readonly onTag?: (tag: string) => void,
+        private readonly onTag?: (tag: string, generated?: boolean) => void,
         private readonly tags = new TagStack(),
         private readonly onMarker?: (opening: boolean) => void,
     ) { }
@@ -1099,21 +1110,38 @@ class HtmlContext {
         if (!token.tag || token.hidden || (token.type === 'softbreak' && !breaks)) {
             return;
         }
-        const literal = this.tag || this.until || this.plaintext || (this.top && rawTextClosers.has(this.top)) || this.top === 'script';
-        if (token.nesting === -1) {
+        this.trackInlineTag(token.tag, token.nesting);
+    }
+
+    // Code and pre suppress math but still participate in HTML tree construction.
+    private get literalMarkup() {
+        const top = this.top;
+        return this.tag || this.until || this.plaintext || top === 'script' || (top && rawTextClosers.has(top));
+    }
+
+    trackInlineTag(tag: string, nesting: number) {
+        const literal = this.literalMarkup;
+        if (tag === 'a' && !literal && !this.foreign) {
+            this.onTag?.(nesting === 1 ? 'a' : '/a', true);
+        }
+        if (nesting === -1) {
             const depth = this.inlineDepths?.pop();
             if (!literal && depth !== undefined && depth >= 0 && this.openTags.length > depth) {
+                if (tag === 'a' && this.tags.lastIndex('a') >= depth) {
+                    this.closeTag('a');
+                }
                 this.closeTo(depth, false);
             }
         } else if (!literal) {
-            if (foreignBreakout.test(token.tag)) {
+            if (foreignBreakout.test(tag)) {
                 this.exitForeign();
-            } else if (token.tag === 'a' && !this.protected) {
+            } else if (tag === 'a' && !this.foreign) {
+                this.restoreFormatting();
                 this.closeImplied('a');
                 this.restoreFormatting();
             }
         }
-        if (token.nesting === 1) {
+        if (nesting === 1) {
             (this.inlineDepths ??= []).push(literal || this.foreign ? -1 : this.openTags.length);
         }
     }
@@ -1138,14 +1166,18 @@ class HtmlContext {
         if (!this.tag && !this.until && opening && foreignBreakout.test(tag)) {
             this.exitForeign();
         }
-        if (!this.protected && (opening || token.type === 'math_block')) {
-            this.closeParagraph(token.type === 'math_block' ? 'p' : tag);
+        const literal = this.literalMarkup;
+        if (!literal && !this.foreign && opening) {
+            this.closeParagraph(tag);
+            if (heading.test(tag) && heading.test(this.openTags.at(-1) ?? '')) {
+                this.popTag();
+            }
+        } else if (!this.protected && token.type === 'math_block') {
+            this.closeParagraph('p');
         }
         if (!token.nesting) {
             return;
         }
-        const top = this.top;
-        const literal = this.plaintext || this.until || this.tag || top === 'script' || (top && rawTextClosers.has(top));
         // Reconstruct before recording the generated container's depth so
         // retained formatting isn't popped and replayed on every block.
         if (opening && !literal && this.reopen) {
@@ -1297,7 +1329,7 @@ class HtmlContext {
             }
             return;
         }
-        if ((!top || top === '#integration' || name === 'table') && (this.openTags.length || this.paragraph)) {
+        if (this.openTags.length || this.paragraph) {
             this.closeImplied(name);
         }
         if (form) {
@@ -1311,7 +1343,7 @@ class HtmlContext {
             if (!selfClosing) {
                 this.openTag(':' + name, name);
             }
-        } else if (name !== '!' && !voidTag.test(name)) {
+        } else if (!voidTag.test(name)) {
             this.openTag(name, undefined, this.attributes);
         }
     }
@@ -1334,7 +1366,7 @@ class HtmlContext {
                 this.finishTag(this.tag, src[pos - 2] === '/' && this.attribute !== 'unquoted');
                 this.tag = this.attributes = '';
                 this.attribute = 'name';
-            } else if ((this.attribute === 'beforeValue' || this.tag === '!') && (char === '"' || char === "'")) {
+            } else if (this.attribute === 'beforeValue' && (char === '"' || char === "'")) {
                 this.quote = char;
                 this.attribute = 'name';
             } else if (this.attribute === 'name' && char === '=') {
@@ -1394,10 +1426,11 @@ class HtmlContext {
     }
 
     scan(src: string, math?: {
+        inline?: boolean;
         angle: FormulaEnd;
         text?(start: number, end: number): void;
-    }, inline?: StateInline, pos = 0) {
-        const pattern = inline ? inlineLookahead : this.onTag ? rawLookahead : markup;
+    }, pos = 0) {
+        const pattern = math?.inline ? inlineLookahead : this.onTag ? rawLookahead : markup;
         while (!this.plaintext && pos < src.length) {
             if (this.until || this.tag) {
                 pos = this.continueMarkup(src, pos);
@@ -1427,12 +1460,6 @@ class HtmlContext {
                 // quote-aware scanner before committing to a text boundary.
                 while ((match = pattern.exec(src))) {
                     if (match[3] && !this.continuesAttributes && !protectedName.test(match[3].slice(1).toLowerCase())) {
-                        continue;
-                    }
-                    if (inline && match[0][0] !== '<') {
-                        inline.pos = match.index;
-                        inline.md.inline.skipToken(inline);
-                        pattern.lastIndex = inline.pos;
                         continue;
                     }
                     // An apparent raw attribute can span several formulas, e.g.
@@ -1473,15 +1500,12 @@ class HtmlContext {
                             this.until = /--!?>/;
                         }
                         break;
-                    case '<![CDATA[': this.until = top === 'svg' || top === 'math' ? /\]\]>/ : bogusCommentEnd; break;
-                    case '<?': this.until = bogusCommentEnd; break;
                     case '<!':
-                        if (/^doctype/i.test(src.slice(pos, pos + 7))) {
-                            this.tag = '!';
-                        } else {
-                            this.until = bogusCommentEnd;
-                        }
+                        // Integration points are themselves foreign elements;
+                        // only their HTML children switch back to bogus comments.
+                        this.until = this.openTags.at(-1)?.startsWith(':') && src.startsWith('[CDATA[', pos) ? /\]\]>/ : bogusCommentEnd;
                         break;
+                    case '<?': this.until = bogusCommentEnd; break;
                     default: {
                         const name = match[0].slice(1).toLowerCase();
                         if (src[pos] === '>') {

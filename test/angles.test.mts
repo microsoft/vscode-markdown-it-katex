@@ -31,7 +31,7 @@ function* spaced([first, ...rest]: string[]): Generator<string> {
 }
 
 function* expressions() {
-	for (const operand of ['b', 'x', 'bc', 'AbC', 'x1', 'y_1']) {
+	for (const operand of ['b', 'x', 'bc', 'AbC', 'x1', 'y_1', 'x-y', 'x-2', 'x1-y2-z']) {
 		const angle = ['<', operand, '>'];
 		yield* spaced(['a', ...angle, 'c']);
 		yield* spaced(['a', ...angle, '-', 'c']);
@@ -101,6 +101,40 @@ test('local and later formatting pairs agree on ownership and respect scope mark
 	for (const template of ['MATH\n\n$x<b>y<i>z$\n\nend</i></b>', 'a|b\n---|---\nMATH|</b>',
 		'MATH\n\n<template></b></template>', 'Before <b>real\n\nMATH\n\nend</b>']) {
 		check(md, template, '$a<b>c$', 'INLINE(a<b>c)');
+	}
+});
+
+test('only rendered links release an outer anchor before a comparison', () => {
+	const start = 'Before <a href="outer">';
+	const references = '\n\n[ref]: inner';
+	const links = ['[link](inner)', '[**link**](inner)', '[link][ref]', '[ref][]', '[ref]', '<https://example.com>',
+		'<me@example.com>', '[outer [link](inner)](dest)', '[![pic](img)](inner)', '[<a href="raw">link](inner)'];
+	for (const gap of [' ', '\n\n']) {
+		for (const link of links) {
+			for (const prefix of [start, `${start}<b>`, `${start}<span>`, `${start}\n\n`]) {
+				const source = `${prefix}${link} $x<a>y$${gap}end</a>${references}`;
+				assert.equal(md.render(source), plain.render(source), source);
+			}
+			check(md, `${start}${link} MATH${references}`, '$x<a>y$', 'INLINE(x<a>y)');
+		}
+		for (const other of ['![alt [link](dest)](img)', '`[link](dest)`', '\\[link](dest)', '[link][missing]',
+			'[link](unfinished', '[link](dest) <a href="new">', '![<https://example.com>](img)']) {
+			check(md, `${start}${other} MATH${gap}end</a>`, '$x<a>y$', 'INLINE(x<a>y)');
+		}
+		const source = `${start}\n\n[ref]\n\n$x<a>y$${gap}end</a>${references}`;
+		assert.equal(md.render(source), plain.render(source), source);
+		for (const template of ['MATH [link](inner)', 'MATH <me@example.com>', '[MATH](inner)', 'MATH\n\n[ref]\n\ntext',
+			'MATH [link](inner) $z<a>w$', 'MATH <a href="inner">link</a>']) {
+			check(md, `Before ${template}${gap}end</a>${references}`, '$x<a>y$', 'INLINE(x<a>y)');
+		}
+		check(md, `Before MATH [link](inner)${gap}end</b>`, '$x<b>y$', '$x<b>y$');
+	}
+	const inLabel = 'Before [$x<a>y$ end</a>](inner)';
+	assert.equal(md.render(inLabel), plain.render(inLabel));
+	const disabled = markFormulas(new MarkdownIt({ html: true }).disable(['link', 'autolink']).use(plugin));
+	for (const link of ['[link](inner)', '<https://example.com>']) {
+		const template = `${start}${link} MATH end</a>`;
+		assert.equal(disabled.render(template.replace('MATH', '$x<a>y$')), disabled.render(template).replace('MATH', 'INLINE(x<a>y)'));
 	}
 });
 
@@ -190,7 +224,7 @@ for (const [open, close, mode] of [
 	});
 
 	test(`${open}...${close} renders inside links, images, lists and formatting`, () => {
-		for (const expr of ['a<b>c', 'a<bc>d', '<xy>', 'a<x1>b', '<AbC>+<x>', 'x<y_1>z', '[0,a<b>c)', 'a<b >c', '<x >^2', '<AbC \t >+<x1 >']) {
+		for (const expr of ['a<b>c', 'a<bc>d', '<xy>', 'a<x1>b', 'a<x-y>b', 'a<x-2y>b', 'a<x-y_1>b', '<AbC>+<x>', 'x<y_1>z', '[0,a<b>c)', 'a<b >c', '<x >^2', '<AbC \t >+<x1 >']) {
 			const formula = open + expr + close;
 			const expected = mathOnly.renderInline(formula);
 			for (const template of [
@@ -220,6 +254,8 @@ for (const [open, close, mode] of [
 		for (const gap of ['', ' ', '\t', ' \t ']) {
 			for (const [tag, closer = ''] of [
 				[`<b${gap}>`, `<i>note</i></B${gap}>`], [`<AbC${gap}>`, '</aBc>'],
+				[`<x-y${gap}>`, '</X-Y>'], [`<x-2${gap}>`, '<i>child</i></x-2>'],
+				[`<x-y${gap}/>`], [`<x-y hidden${gap}>`], [`<x-widget${gap}>`],
 				[`<b${gap}/>`], [`<b title="x"${gap}>`], [`<x disabled${gap}>`],
 				...['span', 'br', 'img', 'code', 'pre', 'script', 'style', 'textarea', 'custom-tag'].map(name => [`<${name}${gap}>`])
 			]) {

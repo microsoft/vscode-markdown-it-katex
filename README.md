@@ -172,7 +172,8 @@ console.log(chemResult);
 
 Common programming expressions such as `$(this).hide(); $("#id").show()`,
 `$.get, $.ajax` and `echo $1 $#` stay literal. Complete formulas such as
-`$("x")$` and `$.x$` still render, as do formulas followed by punctuation,
+`$("x")$` and `$.x$` render, as do padded products and tuples such as
+`$(x) y $` and `$(x), (y) $` and formulas followed by punctuation,
 such as `What is $ x^2 $?` and `What is $(2)(3)$?`. Escape a literal dollar sign as `\$` or put
 code in backticks to avoid ambiguity.
 
@@ -192,7 +193,9 @@ trailing text and subsequent equations in the same paragraph.
 The parser matches nested environment names, skips TeX comments and `\verb`
 spans, and accepts whitespace or comments before the name. Matrix products,
 scripts and common continuations such as `\end{bmatrix}^T + \frac{1}{2}`,
-`+ \operatorname*{rank}(A)` and `+ \verb|x|` stay in the display.
+`+ \operatorname*{rank}(A)`, `+ \textcolor{red}xy` and `+ \verb|x|` stay
+in the display. If a required argument is missing, as in `+ \overline`
+or `+ \frac{1}`, the continuation stays in Markdown.
 Use explicit delimiters for expressions where the end of
 the math could be mistaken for prose.
 
@@ -232,11 +235,13 @@ element such as `<div>` can enclose multiple paragraphs.
 A trailing slash on a non-void HTML tag such as `<span/>` does not close it.
 Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Bare identifiers
 in angle brackets can include spaces or tabs before `>`. Expressions such as
-`$a <b> c$`, `$a<b >c$`, `$<x >^2$`, `$a<bc>d$`, `$<xy>$` and `$a<x1>b$`
+`$a <b> c$`, `$a<b >c$`, `$<x >^2$`, `$a<bc>d$`, `$<xy>$` and `$a<x-y>b$`
 are math unless they open a matching HTML element, as in
 `$a<b>c$<i>note</i></b>`. A formatting element such as `<b>` can also
 have its matching `</b>` in a later paragraph. Multi-letter HTML elements such as `<br>`
-and `<span>` are boundaries. Tag matching sees formatting in link labels,
+and `<span>` and custom elements such as `<my-widget>` are boundaries.
+An inline link, reference link or autolink closes an earlier HTML anchor.
+Tag matching sees formatting in link labels,
 but skips destinations, titles and image descriptions, including shortcut
 reference images. An enclosing `<b>` takes precedence,
 even when it starts in an earlier paragraph. For example, in
