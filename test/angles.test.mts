@@ -117,6 +117,56 @@ test('raw HTML and Markdown share the nearest visible formatting opener across b
 	check(disabled, 'MATH\n\n<div>$x<b>y$</div>\n\nend</b>', '$a<b>c$', 'INLINE(a<b>c)');
 });
 
+test('a rejected dollar closer cannot consume Markdown or the next spaced formula', () => {
+	for (const [delimiter, mode] of [['$', 'INLINE'], ['$$', 'DISPLAY']]) {
+		const rejected = `${delimiter} a<br>b ${delimiter}`;
+		const formula = `${delimiter} z ${delimiter}`;
+		for (const template of [
+			`Before ${rejected} then MATH`, `<div>${rejected}, MATH</div>`,
+			`[${rejected}](url) then MATH`, `[${rejected} then MATH](url)`,
+			`Before ${rejected} [text](url) MATH`, `Before ${rejected} **then** MATH`,
+			`Before ${rejected} then [MATH](url)`
+		]) {
+			check(md, template, formula, `${mode}( z )`);
+		}
+		for (const tail of ['`$`', '[text]($)', '`$$`']) {
+			const source = `[${rejected}](url) then ${tail}`;
+			assert.equal(md.render(source), plain.render(source), source);
+		}
+	}
+	for (const boundary of ['<br>', '<!-- note -->', '<em>x</em>', '<code>$q$</code>', '<code>$$q$$</code>',
+		'<i title="$q$">b</i>', '<i title="$$q$$">b</i>']) {
+		for (const separator of [' then ', ', ', ' ']) {
+			const rejected = `$ a${boundary}b $${separator}`;
+			for (const template of [`Before ${rejected}MATH`, `<div>${rejected}MATH</div>`]) {
+				check(md, template, '$ z $ and $ w $', 'INLINE( z ) and INLINE( w )');
+			}
+		}
+	}
+	for (const template of ['Before $ a<b>c $ then MATH</b>', 'Before $ a<b>c $ then MATH\n\nend</b>']) {
+		check(md, template, '$ z $', 'INLINE( z )');
+	}
+	for (const prefix of ['$ a<br> ', '$5<br>now ', '$5 <em>today</em>, ', '$a<br>b$ then ']) {
+		for (const template of [`Before ${prefix}MATH after`, `<div>${prefix}MATH after</div>`]) {
+			check(md, template, '$ x + y $', 'INLINE( x + y )');
+			check(md, template, '$ x + y $ and $ w $', 'INLINE( x + y ) and INLINE( w )');
+			check(md, template, '$ \\sqrt[3]{x} $ and $ [0,1] $', 'INLINE( \\sqrt[3]{x} ) and INLINE( [0,1] )');
+		}
+	}
+	for (const template of ['Before $ a<br>b $ then MATH', '<div>$ a<br>b $ then MATH</div>']) {
+		check(md, template, '$$q$$ and $ x $ and $ y $', 'DISPLAY(q) and INLINE( x ) and INLINE( y )');
+		for (const tag of ['em', 'b']) {
+			check(md, template, `$ x $ and <${tag}>$ y $</${tag}>`, `INLINE( x ) and <${tag}>INLINE( y )</${tag}>`);
+		}
+	}
+	check(md, 'Before $a<br>b$ then [MATH](url)', '$ z $ and $ w $', 'INLINE( z ) and INLINE( w )');
+	for (const tail of ['and `$`', 'and [price]($)', 'and $5']) {
+		check(md, `Before $ a<br>b $ then MATH ${tail}`, '$ x $', 'INLINE( x )');
+	}
+	check(md, 'Before $ a<br>b $ then MATH', '$ a<b>c $ and $ z $', 'INLINE( a<b>c ) and INLINE( z )');
+	check(md, 'Before $ a<br>b $ then MATH', '$ x $ and [$ y $](url)', 'INLINE( x ) and <a href="url">INLINE( y )</a>');
+});
+
 for (const [open, close, mode] of [
 	['$', '$', 'INLINE'], ['$$', '$$', 'DISPLAY'], ['\\(', '\\)', 'INLINE'], ['\\[', '\\]', 'DISPLAY']
 ]) {

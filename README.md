@@ -191,8 +191,9 @@ An environment immediately following prose uses an embedded display, leaving
 trailing text and subsequent equations in the same paragraph.
 The parser matches nested environment names, skips TeX comments and `\verb`
 spans, and accepts whitespace or comments before the name. Matrix products,
-scripts and common continuations such as `\end{bmatrix}^T + \frac{1}{2}`
-stay in the display. Use explicit delimiters for expressions where the end of
+scripts and common continuations such as `\end{bmatrix}^T + \frac{1}{2}`,
+`+ \operatorname*{rank}(A)` and `+ \verb|x|` stay in the display.
+Use explicit delimiters for expressions where the end of
 the math could be mistaken for prose.
 
 With Markdown-it's `html` enabled, inline formatting tags can surround math,
@@ -209,9 +210,10 @@ const md = new MarkdownIt({ html: true }).use(mk, {
 
 Math delimiters must pair within the same text segment. For example,
 `<div title="$x$">$y$</div>` renders only `y` as math. In
-`Before $$a<br>b$$ then $$z$$`, the line break splits the first expression
-and only `z` renders as math. Formulas stay literal
-in attributes, comments, SVG and MathML subtrees, `code`, `pre` and text-only
+`Before $$a<br>b$$ then $$z$$` and `Before $ a<br>b $ then $ z $`, the line
+break splits the first expression and only `z` renders as math. Formulas stay
+literal in attributes (even across blank lines), comments, SVG and MathML
+subtrees, `code`, `pre` and text-only
 elements such as `script`, `style`, `title`, `textarea` and `noscript`.
 Math resumes when a Markdown-generated tag, such as the `br` from a hard
 line break or the `pre` from a fenced or indented code block, takes the

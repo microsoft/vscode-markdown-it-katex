@@ -16,6 +16,7 @@ type MathMatch = {
     content: string;
     display: boolean;
     end: number;
+    invalidCloser?: boolean;
 };
 
 type MatchMath = (src: string, pos: number) => MathMatch | undefined;
@@ -34,6 +35,9 @@ const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
 // cannot protect a later formula. Avoid tracking HTML just for these runs.
 const simpleLiteral = /(code|pre)>(?:[^<$`\\\]|\n!]|!(?!\[)|\](?![[(]))*<\/\1>/;
 const simpleBlock = new RegExp(`^<${simpleLiteral.source}\\s*$`, 'i');
+// With raw HTML math disabled, only unfinished tags or comments can carry
+// markup into the next block. A quoted '>' does not finish a tag.
+const completeTags = /^[^<]*(?:<\/?[a-z](?:[^<>"']|"[^"]*"|'[^']*')*>[^<]*)*$/i;
 const needsProtection = new RegExp(`<(?!${simpleLiteral.source})(?:${protectedNames})(?=[\\s/>])`, 'i');
 const protectedName = new RegExp(`^(?:${protectedNames})$`);
 const splitProtectedClose = new RegExp(`</(?:${protectedNames})\\s*$`, 'i');
@@ -42,7 +46,7 @@ const bogusCommentEnd = />/;
 // Raw HTML also permits names outside Markdown's ASCII tag grammar.
 const rawName = /[a-z][^\t\n\f\r /<>]*(?:<(?!\/)[^\t\n\f\r /<>]*)?/;
 const tag = new RegExp(`</${rawName.source}(?=${tagBoundary.source})|<${rawName.source}` + /(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/.source);
-const rawAttributes = /(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>`=]+))?)+\s*\/?>/;
+const rawAttributes = /(?:[\t\n\f\r ]+[^\t\n\f\r "'<>/=]+(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r "'<>`=]+))?)+[\t\n\f\r ]*\/?>/;
 // Accept unusual boolean names containing math delimiters, without turning
 // TeX operators in "<a | Y>" or "<y - z>" into boolean attributes.
 const rawMathTag = new RegExp(`<${rawName.source}` + /(?=\s[^<>]*(?:\$|\\(?:\(|\[)))/.source);
@@ -74,12 +78,14 @@ const formatting = /^(?:a|b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)$
 const formattingBoundary = /^(?:applet|caption|marquee|object|td|th|template)$/;
 const tableFrame = /^(?:table|colgroup|tbody|tfoot|thead|tr)$/;
 const cellName = /^(?:td|th)$/;
+const endsCell = /^(?:caption|col|colgroup|tbody|td|tfoot|th|thead|tr)$/;
 const specialElement = /^(?:applet|button|caption|colgroup|frameset|head|html|iframe|marquee|noembed|noframes|noscript|object|script|select|style|tbody|td|template|textarea|tfoot|th|thead|title|tr)$/;
 const foreignBreakout = /^(?:b|big|blockquote|body|br|center|code|dd|div|dl|dt|em|embed|h[1-6]|head|hr|i|img|li|listing|menu|meta|nobr|ol|p|pre|ruby|s|small|span|strike|strong|sub|sup|table|tt|u|ul|var|\/br|\/p)$/;
 const svgIntegration = /^:(?:desc|foreignobject|title)$/;
 const mathIntegration = /^:(?:mi|mo|mn|ms|mtext)$/;
 
-const attributes = /([^\s/=<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
+const htmlSpace = /[\t\n\f\r ]/;
+const attributes = /([^\t\n\f\r /=<>]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]*)))?/g;
 
 // Skip complete values so title="color" does not make a font tag break out.
 function foreignAttributes(name: string, source: string): boolean {
@@ -113,6 +119,7 @@ type InlineContext = {
     initialTags?: TagStack;
     advance?: () => void;
     needsProtection: boolean;
+    literalEnd?: number;
     pairing?: boolean;
     lastTag?: number;
     pendingFormatting?: Token[];
@@ -264,7 +271,8 @@ function scanInline(state: StateInline) {
 }
 
 export function isLiteral(state: StateInline): boolean {
-    return !!scanInline(state)?.html.protected;
+    const context = scanInline(state);
+    return !!context && (context.html.protected || state.pos < (context.literalEnd ?? 0));
 }
 
 export function pushInlineMath(state: StateInline, type: string, markup: string, content: string) {
@@ -320,6 +328,7 @@ const operandAt = new RegExp(operand, 'iy');
 const inlineMarkup = /<(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/;
 const inlineLookahead = new RegExp(/\\[\\`<]|`|<!--|<!\[CDATA\[|<[!?]/.source + `|(?=${inlineMarkup.source})` + /<\/?[a-z][a-z0-9-]*/.source, 'gi');
 const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
+const markdownBoundary = /`|^\]|\]\(|\[$/;
 const inlineMarkupAt = new RegExp(inlineMarkup, 'iy');
 const rawBoundary = new RegExp(`(?!${angle.source}|${operand.source})(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
@@ -533,8 +542,8 @@ class TagPairs {
     private closers?: Set<string>;
     private paired?: Set<number>;
     private readonly candidates: RegExp;
-    private rejectedDisplay?: number;
-    private displayClosers?: Set<number>;
+    private rejected?: MathMatch;
+    private rejectedClosers?: Set<number>;
 
     constructor(
         private readonly src: string,
@@ -545,33 +554,52 @@ class TagPairs {
         this.candidates = latex ? /\$|\\(?:\(|\[)/g : /\$/g;
     }
 
-    rejectDisplay({ markup, end }: MathMatch) {
-        if (markup === '$$') {
-            // The first $$ may be hidden in an attribute or a protected element.
-            this.rejectedDisplay = end - 2;
+    reject(math: MathMatch) {
+        if (math.markup[0] === '$') {
+            // The first dollar may be hidden in an attribute or protected element.
+            this.rejected = math;
         }
     }
 
-    isDisplayCloser(pos: number, math: MathMatch): boolean {
-        if (math.markup !== '$$') {
-            return false;
+    isRejectedCloser(pos: number, math: MathMatch | undefined): boolean {
+        const known = this.rejectedClosers?.has(pos);
+        if (!this.rejected || pos < this.rejected.end - this.rejected.markup.length || this.src[pos] !== '$') {
+            return !!known;
         }
-        if (this.displayClosers?.has(pos)) {
-            return true;
+        // Consume the first visible dollar even when it cannot open math.
+        const display = this.rejected.display;
+        this.rejected = undefined;
+        if (known || !math || math.display !== display) {
+            return !!known;
         }
-        if (this.rejectedDisplay === undefined || pos < this.rejectedDisplay) {
-            return false;
+        if (!display && !markdownBoundary.test(math.content)) {
+            // Pair a run of ambiguous, spaced dollars from the right. An
+            // unmatched price before HTML must not displace complete pairs.
+            let opener = true;
+            let next = math;
+            while (!next.content.includes('<')) {
+                const candidate = this.matchMath(this.src, next.end - 1);
+                if (!candidate || candidate.invalidCloser || markdownBoundary.test(candidate.content)
+                    || inlineTag.test(candidate.content) || /<[a-z]\s*>\s*$/i.test(candidate.content)) {
+                    break;
+                }
+                opener = !opener;
+                next = candidate;
+            }
+            if (opener) {
+                return false;
+            }
+        } else if (display && !math.content.startsWith(']')) {
+            // Don't typeset the separator in "b$$ then $$z$$", but allow an
+            // unmatched opener before a tag followed by a complete "$$ z $$".
+            const disabled = this.options && !this.options.enableMathBlockInHtml;
+            const standalone = math.end === this.src.length || this.src.startsWith('</', math.end)
+                || (this.src[pos - 1] === '>' && /\s/.test(this.src[math.end]));
+            if (!disabled && !math.content.startsWith('</') && (standalone || !/^[,.;:!?]?\s/.test(math.content))) {
+                return false;
+            }
         }
-        this.rejectedDisplay = undefined;
-        // Don't typeset the separator in "b$$ then $$z$$", but allow an
-        // unmatched opener before a tag followed by a complete "$$ z $$".
-        const disabled = this.options && !this.options.enableMathBlockInHtml;
-        const standalone = math.end === this.src.length || this.src.startsWith('</', math.end)
-            || (this.src[pos - 1] === '>' && /\s/.test(this.src[math.end]));
-        if (!disabled && !math.content.startsWith('</') && (standalone || !/^[,.;:!?]?\s/.test(math.content))) {
-            return false;
-        }
-        (this.displayClosers ??= new Set()).add(pos);
+        (this.rejectedClosers ??= new Set()).add(pos);
         return true;
     }
 
@@ -583,11 +611,11 @@ class TagPairs {
         let candidate;
         while ((candidate = candidates.exec(prefix))) {
             const math = this.matchMath(src, candidate.index);
-            if (math && !this.isDisplayCloser(candidate.index, math)) {
+            if (!this.isRejectedCloser(candidate.index, math) && math) {
                 if (math.end > index) {
                     const enabled = !options || (math.display ? options.enableMathBlockInHtml : options.enableMathInlineInHtml);
-                    if (!enabled || (options ? HtmlContext.crossesBoundary(src, index, math.end) : crossesInlineTag(src, candidate.index, math))) {
-                        this.rejectDisplay(math);
+                    if (!enabled || math.invalidCloser || (options ? HtmlContext.crossesBoundary(src, index, math.end) : crossesInlineTag(src, candidate.index, math))) {
+                        this.reject(math);
                         return index;
                     }
                     return math.end;
@@ -653,20 +681,20 @@ class TagPairs {
     }
 }
 
-export function containsHtml(state: StateInline, math: MathMatch, matchMath: MatchMath, latex: boolean): boolean {
-    const { markup, content, end } = math;
-    if (markup === '$$' && inlinePairs.get(state)?.isDisplayCloser(state.pos, math)) {
+export function containsHtml(state: StateInline, math: MathMatch | undefined, matchMath: MatchMath, latex: boolean): boolean {
+    if (inlinePairs.get(state)?.isRejectedCloser(state.pos, math)) {
         return true;
     }
+    if (!math) {
+        return false;
+    }
+    const { markup, content, end } = math;
     const firstAngle = content.indexOf('<');
     if (firstAngle < 0) {
         return false;
     }
     const start = state.pos + markup.length;
-    const crosses = crossesInlineTag(state.src, state.pos, math);
-    if (laterPairs.get(state.tokens)?.has(end) || (crosses && markup !== '$$')) {
-        return true;
-    }
+    const crosses = laterPairs.get(state.tokens)?.has(end) || crossesInlineTag(state.src, state.pos, math);
     if (!crosses && (!mayPairAngle(state.src, start + firstAngle, content)
         || (inlineContexts.get(state.tokens)?.pairing && formattingAngle.test(content)))) {
         return false;
@@ -681,7 +709,7 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
         inlinePairs.set(state, pairs);
     }
     if (crosses || pairs.has(start + pos, end, state)) {
-        pairs.rejectDisplay(math);
+        pairs.reject(math);
         return true;
     }
     return false;
@@ -1034,9 +1062,7 @@ class HtmlContext {
     private closeImplied(name: string) {
         this.closeParagraph(name);
         const scope = this.tags.paragraphScopes?.at(-1);
-        if (scope && cellName.test(scope) && cellName.test(name)) {
-            this.closeTag(scope);
-        } else if (name === 'table' && (scope === 'select' ? this.tags.paragraphScopes?.at(-2) : scope) === 'table') {
+        if (name === 'table' && (scope === 'select' ? this.tags.paragraphScopes?.at(-2) : scope) === 'table') {
             // A select blocks ordinary end tags, not table insertion mode.
             this.closeTag('table');
         }
@@ -1099,6 +1125,12 @@ class HtmlContext {
         const code = token.type === 'fence' || token.type === 'code_block';
         const opening = token.nesting === 1 || token.type === 'hr' || code;
         const tag = code ? 'pre' : token.tag;
+        // The generated <p> terminates an unfinished, unquoted start tag
+        // unless the paragraph itself continues the attribute list.
+        if (this.tag && opening && tag === 'p' && !this.quote && this.attribute === 'name'
+            && this.followingInline && !this.continuesAttributes && !/^[^<>=$\\]+=/.test(this.followingInline)) {
+            this.continueTag('>', 0);
+        }
         if (this.until === bogusCommentEnd && (opening || token.nesting === -1)) {
             this.until = undefined;
             return;
@@ -1246,6 +1278,14 @@ class HtmlContext {
         if (!this.tags.tables && (cellName.test(name) || (name !== 'table' && tableFrame.test(name)) || name === 'caption')) {
             return;
         }
+        // Table scope crosses ordinary descendants (including code and pre),
+        // but stops at a nested table or template.
+        if (this.tags.tables && endsCell.test(name)) {
+            const cell = Math.max(this.tags.lastIndex('td'), this.tags.lastIndex('th'), this.tags.lastIndex('caption'));
+            if (cell > this.tags.lastIndex('table') && cell > this.tags.lastIndex('template')) {
+                this.closeTo(cell, true);
+            }
+        }
         const form = name === 'form' && this.tags.lastIndex('template') < 0;
         if (form && this.tags.formIndex !== undefined) {
             return;
@@ -1299,9 +1339,9 @@ class HtmlContext {
                 this.attribute = 'name';
             } else if (this.attribute === 'name' && char === '=') {
                 this.attribute = 'beforeValue';
-            } else if (this.attribute === 'beforeValue' && !/\s/.test(char)) {
+            } else if (this.attribute === 'beforeValue' && !htmlSpace.test(char)) {
                 this.attribute = 'unquoted';
-            } else if (this.attribute === 'unquoted' && /\s/.test(char)) {
+            } else if (this.attribute === 'unquoted' && htmlSpace.test(char)) {
                 this.attribute = 'name';
             }
         }
@@ -1535,7 +1575,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
         return;
     }
     const enabled = options?.enableMathInlineInHtml || options?.enableMathBlockInHtml;
-    const scanBlocks = (enabled || state.src.includes('<!--')) && state.tokens.some(t => t.type === 'html_block' && !simpleBlock.test(t.content));
+    const scanBlocks = state.tokens.some(t => t.type === 'html_block' && !simpleBlock.test(t.content) && (enabled || !completeTags.test(t.content)));
     if (!prepareTagPairs(state, matchMath, options) && !scanBlocks && !needsProtection.test(state.src)) {
         return;
     }
@@ -1573,12 +1613,15 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                 const match = context.until?.exec(token.content);
                 const until = match?.[0] ?? '';
                 const end = context.continueMarkup(token.content, 0, match);
-                if (end > until.length) {
+                // Let markdown-it parse emphasis and escapes in a continued
+                // attribute, but don't interpret its dollars or embedded tags.
+                const literalEnd = end > 0 && !until && !token.content.slice(0, end).includes('<') ? end : 0;
+                if (!literalEnd && end > until.length) {
                     const prefix = new state.Token('text', '', 0);
                     prefix.content = state.md.utils.unescapeAll(token.content.slice(0, end - until.length));
                     token.children.push(prefix);
                 }
-                if (end > 0) {
+                if (!literalEnd && end > 0) {
                     if (until) {
                         // Escaping the '>' would leave the browser inside the comment.
                         const close = new state.Token('html_inline', '', 0);
@@ -1588,8 +1631,8 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     token.content = token.content.slice(end);
                 }
                 const initialTags = context.inHtml && token.content.includes('</') && hasDelimitedAngle(token.content) ? context.comparisonTags() : undefined;
-                const protect = context.protected || needsProtection.test(token.content);
-                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance, needsProtection: protect });
+                const protect = literalEnd > 0 || context.protected || needsProtection.test(token.content);
+                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance, needsProtection: protect, literalEnd });
                 return;
             }
         }
@@ -1624,13 +1667,14 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
             while ((candidate = candidates.exec(run))) {
                 const pos = start + candidate.index;
                 const math = matchMath(src, pos);
-                if (!math || pairs?.isDisplayCloser(pos, math)) {
+                if (pairs?.isRejectedCloser(pos, math) || !math) {
                     continue;
                 }
                 if (math.end > end) {
-                    if (math.markup === '$$') {
-                        getPairs().rejectDisplay(math);
-                    }
+                    getPairs().reject(math);
+                    continue;
+                }
+                if (math.invalidCloser) {
                     continue;
                 }
                 candidates.lastIndex = math.end - start;

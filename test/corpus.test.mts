@@ -508,6 +508,41 @@ test('form pointers survive implicit removal and respect template and table boun
 	}
 });
 
+test('table cell transitions release protected descendants only within the same table scope', () => {
+	for (const first of ['td', 'th']) {
+		for (const next of ['td', 'th']) {
+			for (const child of ['<pre>', '<code>', '<pre><code>', '<p><code>', '<object><pre>', '<textarea>', '<script>']) {
+				const cells = `<table><tr><${first}>${child}literal<${next}>PROBE</${next}></tr></table>`;
+				checkScope(cells);
+				checkScope(`<table><tr><td>${cells}</td></tr></table>`);
+			}
+		}
+	}
+	for (const start of ['<tr><th>', '<tbody><tr><td>', '</td><td>']) {
+		checkScope(`<table><tr><td><code>literal${start}PROBE</table>`);
+	}
+	for (const start of ['<tr><td>', '<tbody><tr><th>']) {
+		for (const child of ['code', 'pre']) {
+			checkScope(`<table><caption><${child}>literal${start}PROBE</table>`);
+		}
+	}
+	checkScope('<table><tr><td><pre><table><tr><td>PROBE</table></table>');
+	checkScope('<table><tr><td><template><code>literal<td>PROBE</template></table>');
+});
+
+test('foreign attributes use HTML whitespace, not Unicode whitespace', () => {
+	for (const gap of [' ', '\t', '\n', '\f', '\r', '\u00a0', '\u000b', '\u2003', '\ufeff']) {
+		for (const root of ['svg', 'math']) {
+			for (const attrs of [`${gap}color=red`, `color${gap}=red`, `title=x${gap}size=2`, `title="x"${gap}face=test`]) {
+				checkScope(`<div><${root}><font ${attrs}>PROBE</font></${root}></div>`);
+			}
+		}
+		for (const attrs of [`${gap}encoding=text/html`, `encoding=${gap}text/html`, `encoding=text/html${gap}class=x`]) {
+			checkScope(`<div><math><annotation-xml ${attrs}><b>PROBE</b></annotation-xml></math></div>`);
+		}
+	}
+});
+
 test('foreign content breaks out at HTML tags but not at integration points', () => {
 	for (const [root, nested] of [['svg', 'g'], ['math', 'mrow']]) {
 		for (const name of [...Object.values(html.TAG_NAMES), 'font color=red', 'font size="2"', 'font face=test', 'font title="color"', '/br', '/p']) {

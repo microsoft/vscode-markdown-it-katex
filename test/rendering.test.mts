@@ -301,6 +301,24 @@ test('bare matrix superscripts, subscripts and operators belong to the equation,
 	}
 });
 
+test('bare continuations keep complete commands and leave incomplete arguments to Markdown', () => {
+	const matrix = '\\begin{bmatrix}1\\end{bmatrix}';
+	checkBareEnvironments([
+		'\\operatorname*{rank}(A)', '\\operatorname *{rank}(A)', '\\operatorname{rank}(A)', '\\operatorname*{argmax}_{x} f',
+		'\\verb|x|', '\\verb*+x y+', '\\verb|%$|^2 = y', '\\verb!\\end{bmatrix}!', '\\text{\\verb|}|}',
+		'\\hspace*{1em}x', '\\xrightarrow[b]{a}', '\\smash[b]{x}', '\\cfrac[l]{1}{2}', '\\cfrac [r] 12'
+	].map(command => `${matrix} + ${command}`));
+	for (const command of ['\\operatorname*{rank}(A)', '\\verb|x|', '\\alpha']) {
+		const tex = `${matrix} + ${command}`;
+		assert.equal(bare.render(`${tex} *then* $y$`), `<p>${embedded(tex)} <em>then</em> ${typeset('y')}</p>\n`);
+	}
+	for (const command of ['\\operatorname', '\\operatorname*', '\\operatorname*{rank', '\\verb', '\\verb|x', '\\verb|x\nnext|',
+		'\\xrightarrow[b] after', '\\stackrel{a} after', '\\cfrac1 after', '\\cfrac[l]{1}']) {
+		const suffix = ` + ${command}\nNext $y$`;
+		assert.equal(bare.render(matrix + suffix), md.render(`MATRIX${suffix}`).replace('MATRIX', () => embedded(matrix)), command);
+	}
+});
+
 test('verbatim TeX inside bare equations cannot start comments or open or close environments', () => {
 	checkBareEnvironments(['\\verb|%|', '\\verb*+%+', '\\verb|\\end{equation}|', '\\verb`\\begin{x}`']
 		.map(body => `\\begin{equation}${body}\\end{equation}`));

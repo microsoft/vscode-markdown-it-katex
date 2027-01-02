@@ -92,14 +92,17 @@ function matchMath(src: string, pos: number) {
         return;
     }
     const end = match + close.length;
-    if (dollar && (src[end] === '$' || (!display && end < src.length && /\w/.test(src[end])))) {
+    const content = src.slice(start, match);
+    // A dollar inside a tag may look like an invalid closer. The HTML
+    // scanner still needs the rejected span to find the visible closer.
+    const invalidCloser = dollar && (src[end] === '$' || (!display && end < src.length && /\w/.test(src[end])));
+    if (invalidCloser && !content.includes('<')) {
         return;
     }
-    const content = src.slice(start, match);
     if ((!dollar && !content.trim()) || (dollar && !display && programmingDollars(src, content, match))) {
         return;
     }
-    return { markup, content, end, display };
+    return { markup, content, end, display, invalidCloser };
 }
 
 function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolean {
@@ -107,7 +110,13 @@ function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolea
         return false;
     }
     const match = matchMath(state.src, state.pos);
-    if (!match) {
+    if (match && match.end > state.posMax) {
+        return false;
+    }
+    if (state.md.options.html && containsHtml(state, match, matchMath, latex)) {
+        return false;
+    }
+    if (!match || match.invalidCloser) {
         if (state.src[state.pos] !== '$') {
             return false;
         }
@@ -116,13 +125,6 @@ function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolea
         }
         state.pos++;
         return true;
-    }
-    if (match.end > state.posMax) {
-        return false;
-    }
-    // Never consume an HTML tag as part of a formula, including a closing tag.
-    if (state.md.options.html && containsHtml(state, match, matchMath, latex)) {
-        return false;
     }
     if (!silent) {
         pushInlineMath(state, match.display ? 'math_inline_block' : 'math_inline', match.markup, match.content);
@@ -290,13 +292,14 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
 }
 
 const environmentEnds = new WeakMap<StateBlock | StateInline, Map<number, number>>();
+const verbatim = /\\verb(?:\*([^\n]).*?\1|([^a-zA-Z*\n]).*?\2)/y;
 
 // Index once per input. Verbatim spans, escaped backslashes and comments
 // cannot open or close an environment. A block still contains quote prefixes.
 function indexEnvironments(src: string, block: boolean) {
     const ends = new Map<number, number>();
     const stack: { name: string; start: number }[] = [];
-    const commands = /\\[\\%]|%[^\n]*|\\verb(?:\*([^\n]).*?\1|([^a-zA-Z*\n]).*?\2)|\\(begin|end)(?![a-zA-Z])|^[ \t>]*(?:#{1,6}(?=[ \t\n]|$)|```|~~~)/gm;
+    const commands = new RegExp(`${verbatim.source}|` + /\\[\\%]|%[^\n]*|\\(begin|end)(?![a-zA-Z])|^[ \t>]*(?:#{1,6}(?=[ \t\n]|$)|```|~~~)/.source, 'gm');
     const argument = block
         ? /[ \t]*(?:(?:%[^\n]*)?\n[ \t>]*)*\{([^{}\n]+)\}/y
         : /[ \t]*(?:(?:%[^\n]*)?\n[ \t]*)*\{([^{}\n]+)\}/y;
@@ -330,7 +333,8 @@ function indexEnvironments(src: string, block: boolean) {
 
 const operator = /[ \t]*(?:[_^+=-]|\\(?:cdot|times|pm|mp|div|otimes)(?![a-zA-Z])|(?=\\begin))[ \t]*/y;
 const operand = /[ \t]*(\\[a-zA-Z]+|[a-zA-Z](?![a-zA-Z])|\d+(?:\.\d+)?(?!\d|[a-zA-Z]{2})|[{(])/y;
-const rootIndex = /[ \t]*\[/y;
+const optionalArgument = /[ \t]*\[/y;
+const star = /[ \t]*\*/y;
 const lineEnd = /([.,;:]?)[ \t]*(%[^\n]*)?(?=\n|$)/y;
 
 function groupEnd(src: string, pos: number, open: string, close: string) {
@@ -341,6 +345,11 @@ function groupEnd(src: string, pos: number, open: string, close: string) {
             return;
         }
         if (ch === '\\') {
+            verbatim.lastIndex = pos - 1;
+            if (verbatim.test(src)) {
+                pos = verbatim.lastIndex;
+                continue;
+            }
             if (src[pos++] === '\n') {
                 return;
             }
@@ -366,21 +375,32 @@ function operandEnd(src: string, pos: number, ends: Map<number, number>): number
         let next: number | undefined = operand.lastIndex;
         if (atom === '\\begin') {
             next = ends.get(next - atom.length);
+        } else if (atom === '\\verb') {
+            verbatim.lastIndex = next - atom.length;
+            if (!verbatim.test(src)) {
+                return;
+            }
+            next = verbatim.lastIndex;
         } else if (atom === '{' || atom === '(') {
             next = groupEnd(src, next, atom, atom === '{' ? '}' : ')');
-        } else if (atom === '\\sqrt') {
-            rootIndex.lastIndex = next;
-            if (rootIndex.test(src)) {
-                next = groupEnd(src, rootIndex.lastIndex, '[', ']');
+        } else if (atom === '\\operatorname' || atom === '\\hspace') {
+            star.lastIndex = next;
+            if (star.test(src)) {
+                next = star.lastIndex;
+            }
+        } else if (/^\\(?:sqrt|smash|cfrac|x(?:left|right)arrow)$/.test(atom)) {
+            optionalArgument.lastIndex = next;
+            if (optionalArgument.test(src)) {
+                next = groupEnd(src, optionalArgument.lastIndex, '[', ']');
             }
         }
         if (!next) {
             return;
         }
         required = Math.max(0, required - (/^\d/.test(atom) ? atom.length : 1));
-        if (/^\\(?:[dt]?(?:frac|binom)|overset|underset)$/.test(atom)) {
+        if (/^\\(?:[dt]?(?:frac|binom)|cfrac|overset|underset|stackrel)$/.test(atom)) {
             required += 2;
-        } else if (/^\\(?:sqrt|math[a-z]+|text|left|vec|hat|bar)$/.test(atom)) {
+        } else if (/^\\(?:sqrt|smash|x(?:left|right)arrow|operatorname|hspace|math[a-z]+|text|left|vec|hat|bar)$/.test(atom)) {
             required++;
         }
         pos = next;

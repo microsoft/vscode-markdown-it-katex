@@ -896,6 +896,32 @@ test('nested protected tags can split across blank lines', () => {
 	}
 });
 
+test('unfinished raw tags protect attributes across blocks independently of the HTML math switches', () => {
+	const plain = mdIt({ html: true });
+	for (const options of [{}, { enableMathInlineInHtml: true }, { enableMathBlockInHtml: true }, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const source of [
+			'<div title="label\n\n$x$">text</div>', "<div title='label\n\n$x$\n\n$y$'>text</div>",
+			'<div title="a > b\n\n$x$">text</div>',
+			'<div title="label\n\n**bold** $x$">text</div>',
+			'<div hidden\n\ntitle="label\n\n$x$">text</div>',
+			'<div title=\n\n$x$>text</div>', '<div\n\ntitle="$x$">text</div>',
+			'<div><span title="one\n\n$x$">text</span></div>', '<div title="label\n\n$x$',
+		]) {
+			assert.equal(md.render(source), plain.render(source), source);
+		}
+		for (const value of ['$x$', '$$x$$', 'a\n\n$b$\n\nc']) {
+			const source = `<div title="label\n\n${value}\n\n">text</div>\n\n$z$`;
+			assert.deepEqual(math(md, source), [['math_inline', 'z']], source);
+		}
+		assert.deepEqual(math(md, '<div>ordinary text\n\n$x$\n\n</div>'), [['math_inline', 'x']]);
+		for (const tag of ['<div id=x', '<div hidden']) {
+			const source = `${tag}\n\n**bold** and $y$ or $y=2$`;
+			assert.equal(md.render(source), `${tag}\n${md.render('**bold** and $y$ or $y=2$')}`, tag);
+		}
+	}
+});
+
 test('split HTML attributes preserve Markdown escapes and entities', () => {
 	const plain = mdIt({ html: true });
 	for (const options of [{}, htmlOptions]) {
