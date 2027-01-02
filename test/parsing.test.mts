@@ -105,6 +105,32 @@ test('comparison lookahead inherits foreign context across split comments and CD
 	}
 });
 
+test('comparison lookahead does not reclassify unchanged ancestors as wrappers accumulate', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const [block, expected] of [
+		['<div><svg><!--\n\n--><svg></svg></svg> $a<b>c$</b> then $z$\n\n', ['z']],
+		['<div><b><form> $a<b>c$</form></b></aside> then $z$\n\n', ['a<b>c', 'z']]
+	] as const) {
+		// Count visits to one fixed outer tag instead of timing the parser on CI.
+		function visits(count: number) {
+			const classify = t.mock.method(RegExp.prototype, 'test');
+			const formulas = math(md, '<div><x-wrapper>\n\n' + block.repeat(count));
+			classify.mock.restore();
+			assert.deepEqual(formulas.map(([, content]) => content), Array(count).fill(expected).flat());
+			return classify.mock.calls.filter(call => call.arguments[0] === 'x-wrapper').length;
+		}
+		assert.equal(visits(32), visits(4));
+	}
+});
+
+test('comparison lookahead forgets replaced and removed ancestors between blocks', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const replaced = '<div><b>\n\n$a<b>c$</b> then $z$\n\n<div><i>\n\n$a<b>c$</b> then $w$';
+	assert.deepEqual(math(md, replaced), [['math_inline', 'a<b>c'], ['math_inline', 'z'], ['math_inline', 'w']]);
+	const removed = '<div><b><div> $x<i>y$</i>\n\n</b>\n\n</div> $a<b>c$</b> and $z$';
+	assert.deepEqual(math(md, removed), [['math_inline', 'z']]);
+});
+
 test('LaTeX delimiters are opt-in and reuse the existing renderers', () => {
 	const plain = mdIt().use(mdk);
 	const md = mdIt().use(mdk, { enableLatexDelimiters: true });

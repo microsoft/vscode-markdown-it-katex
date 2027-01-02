@@ -92,7 +92,7 @@ const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number 
 type InlineContext = {
     html: HtmlContext;
     next: number;
-    initialTags?: string[];
+    initialTags?: TagStack;
     advance?: () => void;
     needsProtection: boolean;
     pendingFormatting?: Token[];
@@ -546,63 +546,43 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
     return false;
 }
 
-// Markdown can split one HTML element into several blocks at blank lines.
-// Keep the context local to this parse and never pair delimiters across tags.
-class HtmlContext {
-    private readonly protectedTags: { name: string; index: number; foreignStart: number }[] = [];
+class TagStack {
+    readonly names: string[] = [];
     private positions?: Map<string, number[]>;
-    private barriers?: number[];
-    private scopeBarriers?: number[];
-    private itemBarriers?: number[];
+    barriers?: number[];
+    scopeBarriers?: number[];
+    itemBarriers?: number[];
+    paragraphScopes?: string[];
+    tables = 0;
     // An implicitly popped form still suppresses new forms until </form>.
-    private formIndex?: number;
-    private reopen?: { tags: string[]; code: boolean };
-    private paragraphScopes?: string[];
-    private paragraph?: { depth: number; scopes: number };
-    private tables = 0;
-    private scriptState: 'data' | 'escaped' | 'doubleEscaped' = 'data';
-    private plaintext = false;
-    followingInline?: string;
-    private containers?: number[];
-    private inlineDepths?: number[];
-    until?: RegExp;
-    private tag = '';
-    private quote = '';
-    private attributes = '';
-    private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
+    formIndex?: number;
+    private sharedDepth = 0;
+    private probe?: TagStack;
 
-    constructor(private readonly onTag?: (tag: string) => void, readonly openTags: string[] = []) {
-        if (openTags.length) {
-            this.paragraphScopes = openTags.filter(tag => paragraphScope.test(tag));
-            this.tables = this.paragraphScopes.filter(tag => tag === 'table').length;
-            const form = openTags.indexOf('form');
-            if (form >= 0 && !openTags.slice(0, form).includes('template')) {
-                this.formIndex = form;
-            }
+    // Lookahead and the real parse can both close or replace inherited tags.
+    // Reconcile only the suffix changed by either pass since the last probe.
+    comparison() {
+        const probe = this.probe ??= new TagStack();
+        const depth = Math.min(this.sharedDepth, probe.sharedDepth);
+        while (probe.names.length > depth) {
+            probe.pop();
         }
+        for (let i = probe.names.length; i < this.names.length; i++) {
+            probe.push(this.names[i]);
+        }
+        // Opening a form indexes the stack to check for an enclosing template.
+        // Lookahead inherits only a form still present outside templates.
+        const form = this.positions?.get('form')?.[0];
+        probe.formIndex = form !== undefined && form < (this.positions?.get('template')?.[0] ?? Infinity) ? form : undefined;
+        this.sharedDepth = probe.sharedDepth = this.names.length;
+        return probe;
     }
 
-    private get top() {
-        return this.protectedTags.at(-1)?.name;
-    }
-
-    get foreign() {
-        return this.top === 'svg' || this.top === 'math';
-    }
-
-    openTag(name: string, mode = protectedName.test(name) ? name : '') {
-        if (this.positions) {
-            this.indexTag(name, this.openTags.length);
+    push(name: string) {
+        if (this.positions && name) {
+            this.indexTag(name, this.names.length);
         }
-        this.openTags.push(name);
-        if (mode) {
-            const index = this.openTags.length - 1;
-            // A foreign end tag can cross namespaces, but not an HTML child
-            // of an integration point. Keep the start of the contiguous run.
-            const foreignStart = name[0] === ':' && this.openTags.at(-2)?.[0] === ':'
-                ? this.protectedTags.at(-1)?.foreignStart ?? index : index;
-            this.protectedTags.push({ name: mode, index, foreignStart });
-        }
+        this.names.push(name);
         if (paragraphScope.test(name)) {
             (this.paragraphScopes ??= []).push(name);
             if (name === 'table') {
@@ -611,10 +591,10 @@ class HtmlContext {
         }
     }
 
-    private lastIndex(name: string) {
+    lastIndex(name: string) {
         if (!this.positions) {
             this.positions = new Map();
-            this.openTags.forEach((tag, index) => this.indexTag(tag, index));
+            this.names.forEach((tag, index) => this.indexTag(tag, index));
         }
         return this.positions.get(name)?.at(-1) ?? -1;
     }
@@ -637,35 +617,94 @@ class HtmlContext {
         }
     }
 
-    private popTag() {
-        const name = this.openTags.pop()!;
-        this.positions?.get(name)?.pop();
-        while (this.openTags.at(-1) === '') {
-            this.openTags.pop();
-        }
-        if (this.formIndex !== undefined && this.formIndex >= this.openTags.length) {
-            this.formIndex = -1;
-        }
-        while (this.scopeBarriers?.length && this.scopeBarriers.at(-1)! >= this.openTags.length) {
-            this.scopeBarriers.pop();
-        }
-        while (this.protectedTags.length && this.protectedTags[this.protectedTags.length - 1].index >= this.openTags.length) {
-            this.protectedTags.pop();
-        }
-        while (this.barriers?.length && !this.openTags[this.barriers.at(-1)!]) {
+    remove(index: number) {
+        this.sharedDepth = Math.min(this.sharedDepth, index);
+        this.positions!.get(this.names[index])!.pop();
+        this.names[index] = '';
+        if (this.barriers?.at(-1) === index) {
             this.barriers.pop();
         }
-        while (this.itemBarriers?.length && !this.openTags[this.itemBarriers.at(-1)!]) {
-            this.itemBarriers.pop();
+    }
+
+    pop() {
+        const name = this.names.pop()!;
+        this.positions?.get(name)?.pop();
+        while (this.names.at(-1) === '') {
+            this.names.pop();
         }
-        if (formattingBoundary.test(name)) {
-            this.reopen = undefined;
+        this.sharedDepth = Math.min(this.sharedDepth, this.names.length);
+        if (this.formIndex !== undefined && this.formIndex >= this.names.length) {
+            this.formIndex = -1;
+        }
+        while (this.scopeBarriers?.length && this.scopeBarriers.at(-1)! >= this.names.length) {
+            this.scopeBarriers.pop();
+        }
+        while (this.barriers?.length && !this.names[this.barriers.at(-1)!]) {
+            this.barriers.pop();
+        }
+        while (this.itemBarriers?.length && !this.names[this.itemBarriers.at(-1)!]) {
+            this.itemBarriers.pop();
         }
         if (this.paragraphScopes?.at(-1) === name) {
             this.paragraphScopes.pop();
             if (name === 'table') {
                 this.tables--;
             }
+        }
+        return name;
+    }
+}
+
+// Markdown can split one HTML element into several blocks at blank lines.
+// Keep the context local to this parse and never pair delimiters across tags.
+class HtmlContext {
+    private readonly protectedTags: { name: string; index: number; foreignStart: number }[] = [];
+    private reopen?: { tags: string[]; code: boolean };
+    private paragraph?: { depth: number; scopes: number };
+    private scriptState: 'data' | 'escaped' | 'doubleEscaped' = 'data';
+    private plaintext = false;
+    followingInline?: string;
+    private containers?: number[];
+    private inlineDepths?: number[];
+    until?: RegExp;
+    private tag = '';
+    private quote = '';
+    private attributes = '';
+    private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
+
+    constructor(private readonly onTag?: (tag: string) => void, private readonly tags = new TagStack()) { }
+
+    get openTags(): readonly string[] {
+        return this.tags.names;
+    }
+
+    private get top() {
+        return this.protectedTags.at(-1)?.name;
+    }
+
+    get foreign() {
+        return this.top === 'svg' || this.top === 'math';
+    }
+
+    openTag(name: string, mode = protectedName.test(name) ? name : '') {
+        this.tags.push(name);
+        if (mode) {
+            const index = this.openTags.length - 1;
+            // A foreign end tag can cross namespaces, but not an HTML child
+            // of an integration point. Keep the start of the contiguous run.
+            const foreignStart = name[0] === ':' && this.openTags.at(-2)?.[0] === ':'
+                ? this.protectedTags.at(-1)?.foreignStart ?? index : index;
+            this.protectedTags.push({ name: mode, index, foreignStart });
+        }
+    }
+
+    private popTag() {
+        const name = this.tags.pop();
+        while (this.protectedTags.length && this.protectedTags[this.protectedTags.length - 1].index >= this.openTags.length) {
+            this.protectedTags.pop();
+        }
+        if (formattingBoundary.test(name)) {
+            this.reopen = undefined;
         }
         return name;
     }
@@ -688,27 +727,27 @@ class HtmlContext {
         }
         // Index only on a mismatch so repeated stray or out-of-scope end
         // tags never rescan the stack.
-        const foreignIndex = foreignName ? this.lastIndex(foreignName) : -1;
+        const foreignIndex = foreignName ? this.tags.lastIndex(foreignName) : -1;
         if (top && foreignIndex >= top.foreignStart) {
             this.closeTo(foreignIndex, true);
             return;
         }
-        const form = name === 'form' && this.lastIndex('template') < 0;
-        const index = form ? this.formIndex ?? -1 : this.lastIndex(name);
+        const form = name === 'form' && this.tags.lastIndex('template') < 0;
+        const index = form ? this.tags.formIndex ?? -1 : this.tags.lastIndex(name);
         if (form) {
-            this.formIndex = undefined;
+            this.tags.formIndex = undefined;
         }
-        if (index < 0 || (name !== 'template' && this.lastIndex('table') > index)) {
+        if (index < 0 || (name !== 'template' && this.tags.lastIndex('table') > index)) {
             return;
         }
         // Table end tags use table scope. Ordinary scoped end tags cannot
         // cross a cell, object, applet, marquee, caption or template.
-        if (((this.scopeBarriers?.at(-1) ?? -1) > index && !tableFrame.test(name) && !cellName.test(name) && name !== 'template' && name !== 'caption')
-            || (name === 'li' && (this.lastIndex('ul') > index || this.lastIndex('ol') > index))
-            || (name === 'p' && this.lastIndex('button') > index)) {
+        if (((this.tags.scopeBarriers?.at(-1) ?? -1) > index && !tableFrame.test(name) && !cellName.test(name) && name !== 'template' && name !== 'caption')
+            || (name === 'li' && (this.tags.lastIndex('ul') > index || this.tags.lastIndex('ol') > index))
+            || (name === 'p' && this.tags.lastIndex('button') > index)) {
             return;
         }
-        const barrier = (this.barriers?.at(-1) ?? -1) > index;
+        const barrier = (this.tags.barriers?.at(-1) ?? -1) > index;
         if (form && last === name) {
             this.popTag();
             return;
@@ -716,13 +755,9 @@ class HtmlContext {
         if (form || (barrier && formatting.test(name))) {
             // Removing a form or misnested formatting does not close the
             // intervening block. Keep indices stable until descendants pop.
-            this.openTags[index] = '';
-            this.positions!.get(name)!.pop();
+            this.tags.remove(index);
             if (top?.index === index) {
                 this.protectedTags.pop();
-            }
-            if (this.barriers?.at(-1) === index) {
-                this.barriers.pop();
             }
             return;
         }
@@ -769,23 +804,23 @@ class HtmlContext {
 
     comparisonTags() {
         this.restoreFormatting();
-        return this.openTags.slice();
+        return this.tags.comparison();
     }
 
     private closeParagraph(name: string) {
-        if ((!this.paragraph && !this.paragraphScopes?.length) || !paragraphEnd.test(name)) {
+        if ((!this.paragraph && !this.tags.paragraphScopes?.length) || !paragraphEnd.test(name)) {
             return;
         }
         if (this.paragraph) {
             this.endParagraph();
-        } else if (this.paragraphScopes?.at(-1) === 'p') {
+        } else if (this.tags.paragraphScopes?.at(-1) === 'p') {
             this.closeTag('p');
         }
     }
 
     private endParagraph() {
         const top = this.protectedTags.at(-1);
-        if (this.paragraph && (this.paragraphScopes?.length ?? 0) <= this.paragraph.scopes
+        if (this.paragraph && (this.tags.paragraphScopes?.length ?? 0) <= this.paragraph.scopes
             && !(top?.name === '#integration' && top.index >= this.paragraph.depth)) {
             this.closeTo(this.paragraph.depth, false);
             this.paragraph = undefined;
@@ -804,7 +839,7 @@ class HtmlContext {
 
     private closeImplied(name: string) {
         this.closeParagraph(name);
-        const scope = this.paragraphScopes?.at(-1);
+        const scope = this.tags.paragraphScopes?.at(-1);
         if (scope && ((cellName.test(scope) && cellName.test(name)) || (scope === 'table' && name === 'table'))) {
             this.closeTag(scope);
         }
@@ -815,11 +850,11 @@ class HtmlContext {
         if (name === 'li' || definition.test(name)) {
             // List and definition items close through phrasing content, p,
             // address and div, but not through a nested list or table.
-            const index = name === 'li' ? this.lastIndex(name) : Math.max(this.lastIndex('dt'), this.lastIndex('dd'));
-            if (index >= 0 && index === this.itemBarriers?.at(-1)) {
+            const index = name === 'li' ? this.tags.lastIndex(name) : Math.max(this.tags.lastIndex('dt'), this.tags.lastIndex('dd'));
+            if (index >= 0 && index === this.tags.itemBarriers?.at(-1)) {
                 this.closeTo(index, true);
             }
-        } else if (name === 'a' || (name === 'button' && (scope === 'p' ? this.paragraphScopes?.at(-2) : scope) === name)) {
+        } else if (name === 'a' || (name === 'button' && (scope === 'p' ? this.tags.paragraphScopes?.at(-2) : scope) === name)) {
             this.closeTag(name);
         } else if ((top === 'option' && (name === 'option' || name === 'optgroup'))
             || (heading.test(top) && heading.test(name))) {
@@ -886,8 +921,8 @@ class HtmlContext {
         // have closed it before Markdown-it emits the corresponding </p>.
         if (token.tag === 'p') {
             if (!literal && opening) {
-                this.paragraph = { depth: this.openTags.length, scopes: this.paragraphScopes?.length ?? 0 };
-            } else if (!literal && (this.paragraph || this.paragraphScopes?.at(-1) === 'p')) {
+                this.paragraph = { depth: this.openTags.length, scopes: this.tags.paragraphScopes?.length ?? 0 };
+            } else if (!literal && (this.paragraph || this.tags.paragraphScopes?.at(-1) === 'p')) {
                 this.closeTag('p');
                 this.paragraph = undefined;
             }
@@ -996,17 +1031,17 @@ class HtmlContext {
         if (name === 'body' || name === 'head' || name === 'html') {
             return;
         }
-        if (!this.tables && (cellName.test(name) || (name !== 'table' && tableFrame.test(name)) || name === 'caption')) {
+        if (!this.tags.tables && (cellName.test(name) || (name !== 'table' && tableFrame.test(name)) || name === 'caption')) {
             return;
         }
-        const form = name === 'form' && this.lastIndex('template') < 0;
-        if (form && this.formIndex !== undefined) {
+        const form = name === 'form' && this.tags.lastIndex('template') < 0;
+        if (form && this.tags.formIndex !== undefined) {
             return;
         }
-        if (name === 'form' && this.tables && tableFrame.test(this.openTags.at(-1)!)) {
+        if (name === 'form' && this.tags.tables && tableFrame.test(this.openTags.at(-1)!)) {
             // In table mode a form is immediately popped, but retains its pointer.
             if (form) {
-                this.formIndex = -1;
+                this.tags.formIndex = -1;
             }
             return;
         }
@@ -1014,7 +1049,7 @@ class HtmlContext {
             this.closeImplied(name);
         }
         if (form) {
-            this.formIndex = this.openTags.length;
+            this.tags.formIndex = this.openTags.length;
         }
         if (name === 'plaintext') {
             // The HTML tokenizer never leaves PLAINTEXT, even for </plaintext>.

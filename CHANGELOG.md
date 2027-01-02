@@ -10,6 +10,7 @@
 - Preserved math source and line breaks in image descriptions, including bare equations, and kept math delimiters in SVG, MathML and text-only HTML elements literal.
 - Fixed math inside inline HTML formatting tags and prevented delimiters from pairing across tags or consuming later displays.
 - Distinguished comparisons and angle-bracket expressions such as `$a<b >c$`, `$<x >^2$`, `$a<bc>d$` and `$<a_n>$` from HTML tags, including inside formatted link labels and next to reference images.
+- Reused enclosing HTML tags across Markdown blocks to keep comparison parsing linear as unclosed wrappers accumulate.
 - Decoded HTML text references once, including legacy and numeric references without semicolons, without changing TeX escapes.
 - Applied Markdown delimiter rules to raw HTML math, skipped attributes, comments and protected elements, and reduced repeated scans of long HTML blocks.
 - Protected dollar signs in HTML attributes, including mixed boolean and assigned attributes, tag names such as `x$foo` and inline tags following a literal dollar sign.
