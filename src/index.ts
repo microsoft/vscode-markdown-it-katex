@@ -8,7 +8,7 @@ import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
 import type { MarkdownKatexOptions } from '../types';
-import { closesProtectedHtml, containsHtml, decodeHtmlMath, finishInline, handleMathInHtml, hasHtml, isLiteral, protectedFences, rememberBlockSource } from './html';
+import { closesProtectedHtml, containsHtml, finishInline, handleMathInHtml, hasHtml, isLiteral, protectedFences, pushInlineMath, rememberBlockSource } from './html';
 
 function isEscaped(src: string, pos: number): boolean {
     let i = pos;
@@ -58,7 +58,8 @@ function programmingDollars(src: string, content: string, close: number): boolea
     if (call) {
         const rest = content.slice(call[0].length);
         if (/^(?:[.,;(]|\s+[/a-zA-Z_])/.test(rest)) {
-            return next || /\s$/.test(rest);
+            const groups = /^(?:\(|\s+\/\s*\()/.test(rest) && /\)\s*$/.test(rest);
+            return selector || (!groups && /\s$/.test(rest));
         }
         return selector && /^\s+$/.test(rest);
     }
@@ -98,7 +99,7 @@ function matchMath(src: string, pos: number) {
 }
 
 function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolean {
-    if (isLiteral(state.tokens)) {
+    if (isLiteral(state)) {
         return false;
     }
     const match = matchMath(state.src, state.pos);
@@ -120,9 +121,7 @@ function inlineMath(state: StateInline, silent: boolean, latex: boolean): boolea
         return false;
     }
     if (!silent) {
-        const token = state.push(match.display ? 'math_inline_block' : 'math_inline', 'math', 0);
-        token.markup = match.markup;
-        token.content = decodeHtmlMath(match.content, state);
+        pushInlineMath(state, match.display ? 'math_inline_block' : 'math_inline', match.markup, match.content, match.end);
     }
     state.pos = match.end;
     return true;
@@ -365,11 +364,11 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
 }
 
 function inlineBareBlock(state: StateInline, silent: boolean): boolean {
-    if (state.pos !== 0 && state.src[state.pos] !== '\n') {
+    if (state.pos !== 0 && state.src[state.pos] !== '\n' && state.src[state.pos - 1] !== '\n') {
         return false;
     }
     const start = state.src[state.pos] === '\n' ? state.pos + 1 : state.pos;
-    if (!state.src.startsWith('\\begin', start) || isLiteral(state.tokens)) {
+    if (!state.src.startsWith('\\begin', start) || isLiteral(state)) {
         return false;
     }
     const close = environmentEnd(state, start);
@@ -377,10 +376,8 @@ function inlineBareBlock(state: StateInline, silent: boolean): boolean {
         return false;
     }
     if (!silent) {
-        const token = state.push('math_inline_bare_block', 'math', 0);
+        const token = pushInlineMath(state, 'math_inline_bare_block', state.src.slice(state.pos, start), state.src.slice(start, close), close);
         token.block = true;
-        token.markup = '$$';
-        token.content = decodeHtmlMath(state.src.slice(start, close), state);
     }
     state.pos = close;
     return true;
@@ -453,8 +450,8 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
     });
 
     md.core.ruler.before('inline', 'math_in_html', state => handleMathInHtml(state, options, matchMath));
-    // Finish scanning HTML before delimiter post-processing merges or moves tokens.
-    md.inline.ruler2.before('balance_pairs', 'math_end_inline', state => finishInline(state.tokens));
+    // Resolve generated formatting after delimiter pairing but before text tokens merge.
+    md.inline.ruler2.before('fragments_join', 'math_end_inline', finishInline);
     // #endregion
 
     // #region Rendering
@@ -511,7 +508,14 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
                 text += renderInlineAsText.call(this, tokens.slice(start, i), options, env);
                 // Markdown-it omits escaped punctuation in image descriptions.
                 if (type === 'math_inline_bare_block') {
-                    text += '\n' + content;
+                    if (markup) {
+                        let end = text.length;
+                        while (text[end - 1] === ' ') {
+                            end--;
+                        }
+                        text = text.slice(0, end) + markup;
+                    }
+                    text += content;
                 } else {
                     text += markup.startsWith('$') ? markup + content + markup : content;
                 }

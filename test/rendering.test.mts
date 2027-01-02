@@ -61,6 +61,19 @@ test('inline math preserves headings, strips backticks and passes spaces to KaTe
 	assert.equal(md.render(`Euler's identity: $$${tex}$$\n`), `<p>Euler's identity: ${embedded(tex)}</p>\n`);
 });
 
+test('generated formatting around foreign breakouts preserves surrounding tags and TeX operators', () => {
+	for (const root of ['svg', 'math']) {
+		for (const wrap of ['*PROBE*', '**PROBE**', '~~PROBE~~', '[*PROBE*](url)', '`code` PROBE', 'label  \nPROBE']) {
+			const template = `Before <${root}> ${wrap} </${root}>`;
+			for (const expr of ['a*b', 'x_1', 'a<b>c', '\\text{\\&lt;}']) {
+				const source = template.replace('PROBE', `$${expr}$`);
+				const expected = plain.render(template).replace('PROBE', () => typeset(expr));
+				assert.equal(md.render(source), expected, source);
+			}
+		}
+	}
+});
+
 test('standalone and embedded displays use different wrappers', () => {
 	assert.equal(md.render('$$1+1 = 2$$\n'), block('1+1 = 2\n'));
 	assert.equal(md.render('$$ 1+1 = 2 $$\n'), block('1+1 = 2 \n'));
@@ -126,6 +139,20 @@ test('bare displays preserve their parent, adjacent equations and trailing Markd
 				[`${tex} after $y$`, 'MATH after $y$'],
 			]) {
 				assert.equal(dom(bare.render(wrap(src))), dom(md.render(wrap(expected)).replaceAll('MATH', () => embedded(tex))), src);
+			}
+		}
+	}
+});
+
+test('bare environments in image descriptions preserve TeX and only actual Markdown line breaks', () => {
+	for (const tex of ['\\begin{equation}x\\end{equation}', '\\begin{align}a &= b\\\\c &= d\\end{align}']) {
+		for (const prefix of ['', '\n', 'caption\n', 'caption \n', 'caption  \n', 'caption\\\n', 'caption\\\\\n']) {
+			for (const image of ['![LABEL](plot.png)', '![LABEL][ref]\n\n[ref]: plot.png', '![outer ![LABEL](plot.png)](outer.png)']) {
+				for (const label of [`${prefix}FORMULA`, `${prefix}FORMULA\nFORMULA after`]) {
+					const template = image.replace('LABEL', label);
+					const source = template.replaceAll('FORMULA', tex);
+					assert.equal(bare.render(source), plain.render(template).replaceAll('FORMULA', plain.utils.escapeHtml(tex)), source);
+				}
 			}
 		}
 	}

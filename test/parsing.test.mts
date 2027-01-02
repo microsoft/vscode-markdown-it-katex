@@ -88,6 +88,23 @@ test('foreign content stays literal across block and inline boundaries', () => {
 	}
 });
 
+test('comparison lookahead inherits foreign context across split comments and CDATA', () => {
+	for (const options of [{}, htmlOptions]) {
+		const md = mdIt({ html: true }).use(mdk, options);
+		for (const root of ['svg', 'math']) {
+			for (const child of ['svg', 'math']) {
+				for (const [start, end] of [['<!--', '-->'], ['<![CDATA[', ']]>']]) {
+					for (const [tail, paired] of [['$a<b>c$</b>', false], ['<b>$a<b>c$</b>', true], ['[<b>$a<b>c$</b>](url)', true]] as const) {
+						const prefix = `<div><${root}>${start}\n\n${end}<${child}></${child}></${root}>`;
+						const source = `${prefix} ${tail} then $z$`;
+						assert.deepEqual(math(md, source), [...(paired ? [['math_inline', 'a<b>c']] : []), ['math_inline', 'z']], source);
+					}
+				}
+			}
+		}
+	}
+});
+
 test('LaTeX delimiters are opt-in and reuse the existing renderers', () => {
 	const plain = mdIt().use(mdk);
 	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
@@ -358,6 +375,10 @@ test('protected content retains Markdown escapes, entities and HTML boundaries',
 			assert.equal(md.render(text), plain.render(text));
 		}
 		assert.deepEqual(math(md, '$x$ <code>$a*b$ c*</code> $y$'), [['math_inline', 'x'], ['math_inline', 'y']]);
+		for (const prefix of ['Before *foo*', 'Before <svg> *foo* </svg>']) {
+			const source = `${prefix} <code>$a*b$ c*</code>`;
+			assert.equal(md.render(source), plain.render(source), source);
+		}
 		for (const separator of ['\n', '\n\n']) {
 			const displays = `<div><code>\n\n$$x$$${separator}$$y$$\n\n</code></div>`;
 			assert.ok(md.render(displays).includes('$$x$$' + separator + '$$y$$'));
@@ -497,7 +518,7 @@ test('inequalities in raw HTML preserve the formula and following math', () => {
 		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
 		['\\(', '\\)', 'math_inline'], ['\\[', '\\]', 'math_inline_block']
 	]) {
-		for (const formula of ['x<y + z', 'a<b>c', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c', 'a<b and n=1', 'x\n<y + z', 'a<b \\land n=1 \\land y>z']) {
+		for (const formula of ['x<y + z', 'a<b>c', 'x<y^2>z', 'x<a+b>z', 'a<b\\leq{}c>d', 'x<y \\land y>z', 'P(X<a | Y>b)', 'a<b/c', 'a<b and n=1', 'x\n<y + z', 'a<b \\land n=1 \\land y>z']) {
 			const source = `<div>${open}${formula}${close}<em>$w$</em></div>`;
 			assert.deepEqual(math(md, source), [[type, formula], ['math_inline', 'w']], source);
 		}

@@ -42,7 +42,7 @@ test('nested images and all CommonMark reference styles preserve formula text', 
 });
 
 test('tag names, attribute ordering and quoted values protect literal dollars', () => {
-	for (const name of ['a', 'SPAN', 'x-widget', 'x.foo-bar', 'x-\u03b1', 'v:shape', ...Array.from('!&?@[{^', ch => `a${ch}`)]) {
+	for (const name of ['a', 'SPAN', 'x-widget', 'x.foo-bar', 'x-\u03b1', 'v:shape', 'x$foo', 'x\\foo', ...Array.from('!&?@[{^', ch => `a${ch}`)]) {
 		for (const gap of [' ', '\t', '\n']) {
 			for (const prefix of ['', 'hidden ', 'class=ok ', 'title="a > b" ']) {
 				for (const attrs of ['data-probe="$x$"', 'data-$x$', 'data-$x$ class=ok', 'data-$$x$$ class=ok', 'data-\\(x\\) id=x']) {
@@ -57,6 +57,16 @@ test('tag names, attribute ordering and quoted values protect literal dollars', 
 				literal(context.replace('TAG', () => tag));
 			}
 		}
+	}
+});
+
+test('tokenizer-only names affect raw HTML scope but not Markdown inline HTML', () => {
+	for (const name of ['v:shape', 'x-\u03b1', 'x$foo', 'x\\foo', 'a_n', 'x@attr', 'x\u00a0y', 'x<y']) {
+		for (const attrs of ['', ' hidden', ' title="$x$"', ' hidden\n\ntitle="$x$"']) {
+			checkScope(`<div></div><${name}${attrs}>\n\nPROBE`);
+			checkScope(`<div></div><${name}${attrs}>text</${name}>\n\nPROBE`);
+		}
+		checkScope(`Before <${name}>PROBE</${name}>`);
 	}
 });
 
@@ -141,6 +151,15 @@ test('start tags that imply a sibling end restore Markdown entity handling', () 
 	}
 	literal('<p>one\n\n<div>two</div>');
 	literal('<p>one');
+	for (const first of ['li', 'dt', 'dd', 'button', 'a']) {
+		for (const next of first === 'dt' || first === 'dd' ? ['dt', 'dd'] : [first]) {
+			for (const inner of ['<span>', '<abbr><span>', '<b>', '<span><i>', '<div>', '<p>', '<ol>', '<table><tr><td>']) {
+				const siblings = `<${first}>${inner}one<${next}>two</${next}>`;
+				checkScope(`${siblings}\n\nPROBE`);
+				checkScope(`Before ${siblings} PROBE`);
+			}
+		}
+	}
 });
 
 test('equivalent HTML trees with omitted end tags restore Markdown entity handling', () => {
@@ -173,7 +192,7 @@ function probeAncestors(node: DefaultTreeAdapterTypes.Node): DefaultTreeAdapterT
 		for (const child of node.childNodes) {
 			const ancestors = probeAncestors(child);
 			if (ancestors) {
-				if (defaultTreeAdapter.isElementNode(node) && !node.attrs.some(attr => attr.name === 'data-markdown-paragraph')) {
+				if (defaultTreeAdapter.isElementNode(node) && !(node.tagName === 'p' && node.attrs.some(attr => attr.name === 'data-markdown-paragraph'))) {
 					ancestors.push(node);
 				}
 				return ancestors;
@@ -190,24 +209,62 @@ function protectedAncestor(element: DefaultTreeAdapterTypes.Element) {
 
 // Only the probe can become math. Any other dollars are in attributes or
 // protected text. Distinguish generated paragraphs from an explicit <p>.
-function checkScope(template: string, inline = false) {
-	const reference = inline ? plain.parseInline(template, {}) : plain.parse(template, {});
+function checkScope(template: string, inline = false, referenceParser = plain, parser = md) {
+	const reference = inline ? referenceParser.parseInline(template, {}) : referenceParser.parse(template, {});
 	for (const token of reference) {
 		if (token.type === 'paragraph_open') {
 			token.attrSet('data-markdown-paragraph', '');
 		}
+		for (const child of token.children ?? []) {
+			if (child.nesting === 1 && child.tag) {
+				child.attrSet('data-markdown-inline', '');
+			}
+		}
 	}
-	const ancestors = probeAncestors(parseFragment(plain.renderer.render(reference, plain.options, {})));
+	const ancestors = probeAncestors(parseFragment(referenceParser.renderer.render(reference, referenceParser.options, {})));
 	assert.ok(ancestors, template);
 	const literal = ancestors.some(protectedAncestor);
-	const inside = ancestors.length > 0
+	const inside = ancestors.some(node => !node.attrs.some(attr => attr.name === 'data-markdown-inline'))
 		|| reference.some(t => t.type === 'html_block' && t.content.includes('PROBE'));
 	const source = template.replace('PROBE', '$z &lt; y$');
-	const tokens = (inline ? md.parseInline(source, {}) : md.parse(source, {})).flatMap(token => token.children ?? token);
+	const tokens = (inline ? parser.parseInline(source, {}) : parser.parse(source, {})).flatMap(token => token.children ?? token);
 	assert.deepEqual(tokens.filter(token => token.tag === 'math').map(token => token.content),
 		literal ? [] : [inside ? 'z < y' : 'z &lt; y'], source);
 	cases++;
 }
+
+test('generated inline tags exit foreign content only when rendered outside an integration point', () => {
+	for (const breaks of [false, true]) {
+		const stock = mdIt({ html: true, breaks });
+		const parser = mdIt({ html: true, breaks }).use(mdk);
+		for (const [root, child, point] of [['svg', 'g', 'desc'], ['math', 'mrow', 'mi']]) {
+			for (const inner of ['', `<${child}>`, `<${point}>`]) {
+				for (const markup of ['  \n', '\\\n', '\n', '`code` ', '![alt](img) ', '[link](url) ', '<br> ',
+					'*em* ', '**strong** ', '_em_ ', '~~strike~~ ', '*unmatched ', '\\*literal\\* ', '*em PROBE*', '**PROBE**']) {
+					const body = markup.includes('PROBE') ? markup : markup + 'PROBE';
+					checkScope(`Before <${root}>${inner}label ${body}</${root}>`, false, stock, parser);
+				}
+			}
+		}
+	}
+});
+
+test('generated links close raw anchors without becoming raw HTML themselves', () => {
+	for (const link of ['[link](inner)', '[link][ref]', '<https://example.com>', '[**link**](inner)']) {
+		for (const inner of ['', '<span>', '<b>']) {
+			const start = `Before <a href="outer">${inner}`;
+			checkScope(`${start}${link} PROBE\n\n[ref]: inner`);
+			if (link.includes('link')) {
+				checkScope(`${start}${link.replace('link', 'PROBE')}\n\n[ref]: inner`);
+			}
+		}
+	}
+	checkScope('Before <span>[PROBE](inner)</span>');
+	for (const wrap of ['[LABEL](inner)', '*LABEL*', '**LABEL**', '~~LABEL~~']) {
+		checkScope(`Before ${wrap.replace('LABEL', '<span>link')} PROBE`);
+		checkScope(`Before <span>${wrap.replace('LABEL', 'link')} PROBE`);
+	}
+});
 
 function checkReference(input: string, expected: string) {
 	for (const prefix of ['a', String.raw`\alpha \{b\} \\`]) {
@@ -484,6 +541,14 @@ test('punctuation next to a formula does not turn it or the next formula into pr
 				if (main) {
 					assert.equal(main.render(source), expected, `main: ${source}`);
 				}
+				cases++;
+			}
+		}
+		for (const expr of ['(2)(3)', '(a) / (b)', '(x)(y)(z)', '(a) / (b+c)']) {
+			const tex = left + expr + right;
+			for (const suffix of ['?', '#section', '@user', '!']) {
+				const source = `What is $${tex}$${suffix} Next $ y $.`;
+				assert.equal(md.render(source), `<p>What is MATH(${tex})${suffix} Next MATH( y ).</p>\n`, source);
 				cases++;
 			}
 		}

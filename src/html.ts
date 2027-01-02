@@ -34,8 +34,8 @@ const splitProtectedClose = new RegExp(`</(?:${protectedNames})\\s*$`, 'i');
 const bogusCommentEnd = />/;
 
 // Raw HTML also permits names outside Markdown's ASCII tag grammar.
-const rawName = /[a-z][^\s<>/$\\]*(?:<[^\s<>/$\\]*)?/;
-const tag = new RegExp(`</${rawName.source}(?=${tagBoundary.source})|` + /<[a-z][a-z0-9.-]*(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/.source);
+const rawName = /[a-z][^\t\n\f\r /<>]*(?:<(?!\/)[^\t\n\f\r /<>]*)?/;
+const tag = new RegExp(`</${rawName.source}(?=${tagBoundary.source})|<${rawName.source}` + /(?=(?:\s+[a-z_:][\w.:-]*)*\s*\/?>)/.source);
 const rawAttributes = /(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>`=]+))?)+\s*\/?>/;
 // Accept unusual boolean names containing math delimiters, without turning
 // TeX operators in "<a | Y>" or "<y - z>" into boolean attributes.
@@ -45,8 +45,8 @@ const rawMathTag = new RegExp(`<${rawName.source}` + /(?=\s[^<>]*(?:\$|\\(?:\(|\
 const assignedTag = new RegExp(`<${rawName.source}` + /(?=\s(?:[^<>/=\\$+|]+=|[^<>/=]+=\s*["']))/.source);
 // A nested tag can start partway through a line. Only carry an unfinished
 // attribute list at the block boundary, not comparisons like "x<y + z".
-const blockOpener = /(?<=^[ \t]*)<[a-z][\w.-]*(?=\s)/;
-const splitOpener = /<[a-z][\w.-]*(?=(?:\s+[\w.:@\[\]-]+)*\s*\n$)/;
+const blockOpener = new RegExp(`(?<=^[ \\t]*)<${rawName.source}(?=\\s)`);
+const splitOpener = new RegExp(`<${rawName.source}` + /(?=(?:\s+[\w.:@\[\]-]+)*\s*\n$)/.source);
 const attributeContinuation = new RegExp(`^${rawAttributes.source}`);
 const markup = new RegExp([
     /<!--|<!\[CDATA\[|<[!?]/.source, tag.source, blockOpener.source,
@@ -57,7 +57,6 @@ const markup = new RegExp([
     `(${splitOpener.source})`,
 ].join('|'), 'gi');
 const rawLookahead = new RegExp(markup);
-const inlineLookahead = new RegExp(/\\[\\`<]|`/.source + '|' + markup.source, 'gi');
 const voidName = /area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr/;
 const voidTag = new RegExp(`^(?:${voidName.source})$`);
 const paragraphEnd = /^(?:address|article|aside|blockquote|center|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|li|listing|main|menu|nav|ol|p|plaintext|pre|search|section|summary|table|ul|xmp)$/;
@@ -89,7 +88,16 @@ function foreignAttributes(name: string, source: string): boolean {
 }
 
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
-const inlineContexts = new WeakMap<Token[], { html: HtmlContext; next: number; initialTags?: string[]; advance?: () => void }>();
+type InlineContext = {
+    html: HtmlContext;
+    next: number;
+    initialTags?: string[];
+    advance?: () => void;
+    hasInlineEntities?: boolean;
+    deferred?: { start: number; candidates: Map<number, { token: Token; end: number }>; literal?: HtmlContext };
+    readingLiteral?: boolean;
+};
+const inlineContexts = new WeakMap<Token[], InlineContext>();
 
 export function closesProtectedHtml(state: StateBlock, line: string, index: number, end: number): boolean | 'split' {
     if (!state.md.options.html || (!line.includes('>') && !line.includes('</'))) {
@@ -165,43 +173,116 @@ export function rememberBlockSource(state: StateBlock, token: Token) {
     }
 }
 
-function scanInline(tokens: Token[], create = false) {
+function scanInline(state: StateInline, create = false) {
+    const { tokens } = state;
     let context = inlineContexts.get(tokens);
     if (!context && create) {
         context = { html: new HtmlContext(), next: 0 };
         inlineContexts.set(tokens, context);
     }
-    if (!context) {
-        return;
+    if (!context || context.readingLiteral) {
+        return context;
     }
-    // Only tags recognized by Markdown-it count, not text in backticks or escapes.
     while (context.next < tokens.length) {
         const token = tokens[context.next++];
-        if (token.type === 'html_inline') {
-            context.html.scan(token.content);
+        if (context.deferred) {
+            // Later code and raw-text elements still need ordinary Markdown
+            // tokenization, including delimiters that pair across a dollar.
+            if (token.type === 'html_inline' && (context.deferred.literal || protectedTag.test(token.content))) {
+                (context.deferred.literal ??= new HtmlContext()).scan(token.content);
+            }
+        } else if (token.type === 'text' && (token.content === '*' || token.content === '_' || token.content === '~~')
+            && (context.html.foreign || (!context.html.protected && (context.hasInlineEntities ??= state.src.includes('<') && state.src.includes('&'))))) {
+            // Matched delimiters can exit foreign content or close raw descendants.
+            context.deferred = { start: context.next - 1, candidates: new Map() };
+        } else {
+            context.html.trackInline(token, state.md.options.breaks);
         }
     }
     return context;
 }
 
-export function isLiteral(tokens: Token[]): boolean {
-    return scanInline(tokens)?.html.protected ?? false;
+export function isLiteral(state: StateInline): boolean {
+    const context = scanInline(state);
+    if (context?.deferred) {
+        const literal = context.deferred.literal;
+        return !!context.readingLiteral || !!(literal?.protected && !literal.foreign);
+    }
+    return !!context?.html.protected;
 }
 
-export function decodeHtmlMath(content: string, state?: StateInline): string {
-    if (!content.includes('&') || (state && (!state.md.options.html || !scanInline(state.tokens, true)?.html.inHtml))) {
+export function pushInlineMath(state: StateInline, type: string, markup: string, content: string, end: number) {
+    const context = inlineContexts.get(state.tokens);
+    let token: Token;
+    if (context?.deferred) {
+        // Keep the literal range until Markdown-it resolves emphasis. Delimiters
+        // inside TeX must not pair with the surrounding Markdown.
+        if (state.pending) {
+            state.pushPending();
+        }
+        const start = state.tokens.length;
+        const max = state.posMax;
+        const delimiters = state.delimiters;
+        state.delimiters = [];
+        context.readingLiteral = true;
+        state.posMax = end;
+        try {
+            state.md.inline.tokenize(state);
+            if (state.delimiters.length) {
+                state.tokens_meta.push({ delimiters: state.delimiters });
+            }
+        } finally {
+            state.posMax = max;
+            state.delimiters = delimiters;
+            context.readingLiteral = false;
+        }
+        if (state.tokens.length === start) {
+            // An inline plugin can consume source without emitting a token.
+            state.push('text', '', 0);
+        }
+        token = new state.Token(type, 'math', 0);
+        context.next = state.tokens.length;
+        context.deferred.candidates.set(start, { token, end: context.next });
+    } else {
+        token = state.push(type, 'math', 0);
+        content = decodeHtmlMath(content, state);
+    }
+    token.markup = markup;
+    token.content = content;
+    return token;
+}
+
+function decodeHtmlMath(content: string, state?: StateInline): string {
+    if (!content.includes('&') || (state && (!state.md.options.html || !scanInline(state, true)?.html.inHtml))) {
         return content;
     }
     // HTML text mode accepts legacy references and leaves TeX escapes intact.
     return decodeHTML(content);
 }
 
-export function finishInline(tokens: Token[]): boolean {
-    const context = scanInline(tokens);
+export function finishInline(state: StateInline): boolean {
+    const { tokens } = state;
+    const context = inlineContexts.get(tokens);
     if (!context) {
         return false;
     }
     inlineContexts.delete(tokens);
+    const { html, deferred } = context;
+    let write = deferred?.start ?? context.next;
+    for (let i = write; i < tokens.length; i++) {
+        const candidate = deferred?.candidates.get(i);
+        if (candidate && !html.protected) {
+            if (html.inHtml) {
+                candidate.token.content = decodeHtmlMath(candidate.token.content);
+            }
+            tokens[write++] = candidate.token;
+            i = candidate.end - 1;
+        } else {
+            html.trackInline(tokens[i], state.md.options.breaks);
+            tokens[write++] = tokens[i];
+        }
+    }
+    tokens.length = write;
     context.advance?.();
     return true;
 }
@@ -220,10 +301,15 @@ const htmlNames = [
 ].join('|');
 const angle = new RegExp(`<(?!(?:${htmlNames})[ \\t]*>)[a-z][a-z0-9]*[ \\t]*>`, 'i');
 const angleAt = new RegExp(angle, 'iy');
+// These are valid tokenizer names too, but in a formula prefer operands
+// with subscripts, operators or TeX commands over an attribute-free tag.
+const operand = /<[a-z][a-z0-9]*[_+^\\=()*{}][^\t\n\f\r /<>]*[ \t]*>/;
+const operandAt = new RegExp(operand, 'iy');
 const inlineMarkup = /<(?:[!?]|\/[a-z][a-z0-9-]*\s*>|[a-z][a-z0-9-]*(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>)/;
+const inlineLookahead = new RegExp(/\\[\\`<]|`|<!--|<!\[CDATA\[|<[!?]/.source + `|(?=${inlineMarkup.source})` + /<\/?[a-z][a-z0-9-]*/.source, 'gi');
 const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
 const inlineMarkupAt = new RegExp(inlineMarkup, 'iy');
-const rawBoundary = new RegExp(`(?!${angle.source})(?:${markup.source})`, 'gi');
+const rawBoundary = new RegExp(`(?!${angle.source}|${operand.source})(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
 
 function crossesInlineTag(src: string, start: number, math: MathMatch): boolean {
@@ -471,6 +557,7 @@ class HtmlContext {
     private readonly protectedTags: { name: string; index: number; foreignStart: number }[] = [];
     private positions?: Map<string, number[]>;
     private barriers?: number[];
+    private itemBarriers?: number[];
     private reopen?: { tags: string[]; code: boolean };
     private paragraphScopes?: string[];
     private paragraph?: { depth: number; scopes: number };
@@ -479,6 +566,7 @@ class HtmlContext {
     private plaintext = false;
     followingInline?: string;
     private containers?: number[];
+    private inlineDepths?: number[];
     until?: RegExp;
     private tag = '';
     private quote = '';
@@ -496,6 +584,10 @@ class HtmlContext {
         return this.protectedTags.at(-1)?.name;
     }
 
+    get foreign() {
+        return this.top === 'svg' || this.top === 'math';
+    }
+
     openTag(name: string, mode = protectedName.test(name) ? name : '') {
         if (this.positions) {
             this.indexTag(name, this.openTags.length);
@@ -506,7 +598,7 @@ class HtmlContext {
             // A foreign end tag can cross namespaces, but not an HTML child
             // of an integration point. Keep the start of the contiguous run.
             const foreignStart = name[0] === ':' && this.openTags.at(-2)?.[0] === ':'
-                ? this.protectedTags.at(-1)!.foreignStart : index;
+                ? this.protectedTags.at(-1)?.foreignStart ?? index : index;
             this.protectedTags.push({ name: mode, index, foreignStart });
         }
         if (paragraphScope.test(name)) {
@@ -517,9 +609,20 @@ class HtmlContext {
         }
     }
 
+    private lastIndex(name: string) {
+        if (!this.positions) {
+            this.positions = new Map();
+            this.openTags.forEach((tag, index) => this.indexTag(tag, index));
+        }
+        return this.positions.get(name)?.at(-1) ?? -1;
+    }
+
     private indexTag(name: string, index: number) {
         if (paragraphEnd.test(name) || specialElement.test(name)) {
             (this.barriers ??= []).push(index);
+            if (name !== 'address' && name !== 'div' && name !== 'p') {
+                (this.itemBarriers ??= []).push(index);
+            }
         }
         const stack = this.positions!.get(name);
         if (stack) {
@@ -540,6 +643,9 @@ class HtmlContext {
         }
         while (this.barriers?.length && !this.openTags[this.barriers.at(-1)!]) {
             this.barriers.pop();
+        }
+        while (this.itemBarriers?.length && !this.openTags[this.itemBarriers.at(-1)!]) {
+            this.itemBarriers.pop();
         }
         if (formattingBoundary.test(name)) {
             this.reopen = undefined;
@@ -571,25 +677,21 @@ class HtmlContext {
         }
         // Index only on a mismatch so repeated stray or out-of-scope end
         // tags never rescan the stack.
-        if (!this.positions) {
-            this.positions = new Map();
-            this.openTags.forEach((tag, index) => this.indexTag(tag, index));
-        }
-        const foreignIndex = foreignName ? this.positions.get(foreignName)?.at(-1) : undefined;
-        if (foreignIndex !== undefined && top && foreignIndex >= top.foreignStart) {
+        const foreignIndex = foreignName ? this.lastIndex(foreignName) : -1;
+        if (top && foreignIndex >= top.foreignStart) {
             this.closeTo(foreignIndex, true);
             return;
         }
-        const index = this.positions.get(name)?.at(-1);
-        if (index === undefined || (this.positions.get('table')?.at(-1) ?? -1) > index) {
+        const index = this.lastIndex(name);
+        if (index < 0 || this.lastIndex('table') > index) {
             return;
         }
         const barrier = (this.barriers?.at(-1) ?? -1) > index;
-        if ((name === 'form' && !this.positions.get('template')?.length) || (barrier && formatting.test(name))) {
+        if ((name === 'form' && this.lastIndex('template') < 0) || (barrier && formatting.test(name))) {
             // Removing a form or misnested formatting does not close the
             // intervening block. Keep indices stable until descendants pop.
             this.openTags[index] = '';
-            this.positions.get(name)!.pop();
+            this.positions!.get(name)!.pop();
             if (top?.index === index) {
                 this.protectedTags.pop();
             }
@@ -681,11 +783,48 @@ class HtmlContext {
             this.closeTag(scope);
         }
         const top = this.openTags.at(-1);
-        if (top && ((top === name && (name === 'li' || name === 'a' || name === 'button'))
-            || (top === 'option' && (name === 'option' || name === 'optgroup'))
-            || (heading.test(top) && heading.test(name))
-            || (definition.test(top) && definition.test(name)))) {
+        if (!top) {
+            return;
+        }
+        if (name === 'li' || definition.test(name)) {
+            // List and definition items close through phrasing content, p,
+            // address and div, but not through a nested list or table.
+            const index = name === 'li' ? this.lastIndex(name) : Math.max(this.lastIndex('dt'), this.lastIndex('dd'));
+            if (index >= 0 && index === this.itemBarriers?.at(-1)) {
+                this.closeTo(index, true);
+            }
+        } else if (name === 'a' || (name === 'button' && (scope === 'p' ? this.paragraphScopes?.at(-2) : scope) === name)) {
+            this.closeTag(name);
+        } else if ((top === 'option' && (name === 'option' || name === 'optgroup'))
+            || (heading.test(top) && heading.test(name))) {
             this.closeTag(top);
+        }
+    }
+
+    trackInline(token: Token, breaks?: boolean) {
+        if (token.type === 'html_inline') {
+            this.scan(token.content);
+            return;
+        }
+        if (!token.tag || token.hidden || (token.type === 'softbreak' && !breaks)) {
+            return;
+        }
+        const literal = this.tag || this.until || this.plaintext || (this.top && rawTextClosers.has(this.top)) || this.top === 'script';
+        if (token.nesting === -1) {
+            const depth = this.inlineDepths?.pop();
+            if (!literal && depth !== undefined && depth >= 0 && this.openTags.length > depth) {
+                this.closeTo(depth, false);
+            }
+        } else if (!literal) {
+            if (foreignBreakout.test(token.tag)) {
+                this.exitForeign();
+            } else if (token.tag === 'a' && !this.protected) {
+                this.closeImplied('a');
+                this.restoreFormatting();
+            }
+        }
+        if (token.nesting === 1) {
+            (this.inlineDepths ??= []).push(literal ? -1 : this.openTags.length);
         }
     }
 
@@ -961,12 +1100,10 @@ class HtmlContext {
                         pattern.lastIndex = inline.pos;
                         continue;
                     }
-                    if (inline && match[2]) {
-                        continue;
-                    }
                     // An apparent raw attribute can span several formulas, e.g.
                     // "$x<y + z$ and $u$ if $y>z$". Check the first formula alone.
-                    if (math && !top && (match[2] || angleName(src, match.index))) {
+                    operandAt.lastIndex = match.index;
+                    if (math && !top && (match[2] || match[0].includes('$') || angleName(src, match.index) || operandAt.test(src))) {
                         mathEnd = math.angle(mathEnd, match.index);
                         if (mathEnd > match.index) {
                             pattern.lastIndex = mathEnd;

@@ -32,7 +32,8 @@ parse5's tokenizer modes and HTML trees to test text-only elements, escaped
 script data, split tags and end tags implied by a sibling or ancestor.
 The corpus inserts formulas between tags as well as after complete fragments,
 and checks entity decoding against the formula's ancestors in stock markdown-it
-output. It covers generated paragraphs, foreign content and malformed markup.
+output. It covers generated paragraphs, links, line breaks and formatting,
+foreign content, custom tag names and malformed markup.
 Rendering tests also check the parsed DOM around bare equations so that browser
 repairs to invalid nested paragraphs are visible.
 
@@ -161,8 +162,8 @@ console.log(chemResult);
 
 Common programming expressions such as `$(this).hide(); $("#id").show()`,
 `$.get, $.ajax` and `echo $1 $#` stay literal. Complete formulas such as
-`$("x")$` and `$.x$` still render, as do padded formulas followed by
-punctuation, such as `What is $ x^2 $?`. Escape a literal dollar sign as `\$` or put
+`$("x")$` and `$.x$` still render, as do formulas followed by punctuation,
+such as `What is $ x^2 $?` and `What is $(2)(3)$?`. Escape a literal dollar sign as `\$` or put
 code in backticks to avoid ambiguity.
 
 A display formula on the line immediately after list item text stays in that item.
@@ -197,6 +198,8 @@ Math delimiters must pair within the same text segment. For example,
 and only `z` renders as math. Formulas stay literal
 in attributes, comments, SVG and MathML subtrees, `code`, `pre` and text-only
 elements such as `script`, `style`, `title`, `textarea` and `noscript`.
+Math resumes when a Markdown-generated tag, such as the `br` from a hard
+line break, takes the following text out of SVG or MathML.
 The obsolete `<plaintext>` element makes the rest of the input literal, even
 after `</plaintext>`. Image descriptions retain formula text instead of
 inserting typeset HTML in the `alt` attribute.
