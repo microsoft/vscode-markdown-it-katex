@@ -1,0 +1,10 @@
+{
+    "compilerOptions": {
+        "module": "NodeNext",
+        "target": "ES2022",
+        "strict": true,
+        "noEmit": true,
+        "allowImportingTsExtensions": true
+    },
+    "include": ["*.mts"]
+}

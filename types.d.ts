@@ -1,7 +1,17 @@
-import type MarkdownIt from 'markdown-it';
-import Katex from "katex"
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See LICENSE in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
 
-export interface MarkdownKatexOptions {
+import type MarkdownIt = require('markdown-it');
+import type Katex from 'katex';
+
+interface MarkdownKatexOptions {
+    /**
+     * Recognize `\(...\)` inline and `\[...\]` display math instead of Markdown escapes.
+     */
+    readonly enableLatexDelimiters?: boolean;
+
     /**
      * Enable rendering of bare `\begin` `\end` blocks without `$$` delimiters.
      */
@@ -39,4 +49,10 @@ export interface MarkdownKatexOptions {
     katex?: typeof Katex
 }
 
-export default function (md: MarkdownIt, options?: MarkdownKatexOptions): MarkdownIt;
+declare function markdownItKatex(md: MarkdownIt, options?: MarkdownKatexOptions): MarkdownIt;
+
+declare namespace markdownItKatex {
+    export { markdownItKatex as default, MarkdownKatexOptions };
+}
+
+export = markdownItKatex;

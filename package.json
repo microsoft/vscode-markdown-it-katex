@@ -4,15 +4,32 @@
     "description": "Markdown-it plugin that provides VS Code's KaTeX support",
     "main": "dist/index.js",
     "types": "types.d.ts",
+    "exports": {
+        ".": {
+            "import": {
+                "types": "./types.d.mts",
+                "default": "./index.mjs"
+            },
+            "require": {
+                "types": "./types.d.ts",
+                "default": "./dist/index.js"
+            }
+        },
+        "./dist/index": "./dist/index.js",
+        "./dist/index.js": "./dist/index.js",
+        "./package.json": "./package.json"
+    },
     "files": [
         "dist/index.js",
+        "dist/html.js",
+        "index.mjs",
+        "types.d.mts",
         "types.d.ts"
     ],
     "scripts": {
         "compile": "tsc -p .",
         "watch": "tsc -p . -watch",
-        "test": "node test/all.js",
-        "test-render": "node test/test-render.js test/test.md > test/out.html"
+        "test": "tsc -p test && node --test \"test/*.test.mts\""
     },
     "engines": {
         "node": ">=24.23.0",
@@ -45,13 +62,15 @@
     },
     "license": "MIT",
     "dependencies": {
+        "entities": "^4.5.0",
         "katex": "^0.19.1"
     },
     "devDependencies": {
         "@types/markdown-it": "^12.2.3",
+        "@types/node": "^24.0.0",
         "markdown-it": "^14.0.0",
         "markdown-it-testgen": "^0.1.6",
-        "tape": "^5.6.0",
+        "parse5": "^8.1.1",
         "typescript": "^5.3.0"
     }
 }
