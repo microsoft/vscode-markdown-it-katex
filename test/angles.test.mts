@@ -7,25 +7,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import MarkdownIt from 'markdown-it';
 import plugin from '@vscode/markdown-it-katex';
-import { mainPlugin } from './compatibility.mts';
+import { mainPlugin, markFormulas } from './compatibility.mts';
 
 const options = { enableMathInlineInHtml: true, enableMathBlockInHtml: true, enableLatexDelimiters: true };
 const plain = new MarkdownIt({ html: true });
 const mathOnly = new MarkdownIt().use(plugin, options);
 const rendered = new MarkdownIt({ html: true }).use(plugin, options);
 
-// Compare the exact TeX, display mode and surrounding Markdown, not KaTeX's
-// output or the different wrappers used for embedded displays on main.
-function parser(math: typeof plugin, html: boolean) {
-	const md = new MarkdownIt({ html }).use(math, options);
-	md.renderer.rules.math_inline = (tokens, i) => `INLINE(${tokens[i].content})`;
-	md.renderer.rules.math_block = md.renderer.rules.math_inline_block = (tokens, i) => `DISPLAY(${tokens[i].content})`;
-	return md;
-}
-
-const noHtml = parser(plugin, false);
-const md = parser(plugin, true);
-const main = mainPlugin && parser(mainPlugin, true);
+const noHtml = markFormulas(new MarkdownIt().use(plugin, options));
+const md = markFormulas(new MarkdownIt({ html: true }).use(plugin, options));
+const main = mainPlugin && markFormulas(new MarkdownIt({ html: true }).use(mainPlugin, options));
 
 function* spaced([first, ...rest]: string[]): Generator<string> {
 	if (!rest.length) {
@@ -80,6 +71,50 @@ test('a slash on a formatting tag does not give its closer to a comparison', () 
 			}
 		}
 	}
+});
+
+test('hidden or already paired closers cannot claim comparisons in earlier paragraphs', () => {
+	for (const after of ['`</b>`', '[literal](</b>)', '[literal](url "</b>")', '![</b>](img)', '\\</b>',
+		'<!-- </b> -->', '<code></b></code>', 'another <b>bold</b>', '```\n</b>\n```', '<script>foo</b></script>', '<svg>  \n</b>']) {
+		check(md, `Before MATH\n\n${after}`, '$a<b>c$', 'INLINE(a<b>c)');
+	}
+});
+
+test('a real matching end tag in a later paragraph retains the nearest opening formatting tag', () => {
+	for (const after of ['still bold</b> after', '</b> after', '[end</B>](url)', '<div></b></div>',
+		'<div>end</b/></div>', '<div>end</b title=">"></div>',
+		'<svg> *x* </b>', '<svg> `x` </b>', '<svg> ![x](img) </b>', '<svg> text  \n</b>']) {
+		const source = `Before $a<b>c$<i>note</i>\n\n${after}`;
+		assert.equal(md.render(source), plain.render(source));
+	}
+	const repeated = 'Before $a<b>c$\n\n'.repeat(200);
+	const result = md.render(`${repeated}end</b>`);
+	assert.equal(result.match(/INLINE\(a<b>c\)/g)?.length, 199);
+	assert.ok(result.endsWith('<p>Before $a<b>c$</p>\n<p>end</b></p>\n'));
+});
+
+test('local and later formatting pairs agree on ownership and respect scope markers', () => {
+	const local = '$a<b>c$\n\n$x<b>y$</b>\n\nend</b>';
+	assert.equal(md.render(local), plain.render(local));
+	const foreign = '<svg>$a<b>c$<i>$x<b>y$</i></b>';
+	assert.equal(md.render(`${foreign}\n\nend </u>`), md.render(foreign) + plain.render('end </u>'));
+	for (const template of ['MATH\n\n$x<b>y<i>z$\n\nend</i></b>', 'a|b\n---|---\nMATH|</b>',
+		'MATH\n\n<template></b></template>', 'Before <b>real\n\nMATH\n\nend</b>']) {
+		check(md, template, '$a<b>c$', 'INLINE(a<b>c)');
+	}
+});
+
+test('raw HTML and Markdown share the nearest visible formatting opener across blocks', () => {
+	for (const [open, close] of [['$', '$'], ['$$', '$$'], ['\\(', '\\)'], ['\\[', '\\]']]) {
+		const raw = `<div>${open}x<b>y${close}</div>`;
+		const source = `${raw}\n\nend</b>`;
+		assert.equal(md.render(source), plain.render(source));
+		check(md, `MATH\n\n${source}`, '$a<b>c$', 'INLINE(a<b>c)');
+		const hidden = `${raw}\n\n\`</b>\``;
+		assert.equal(md.render(hidden), md.render(raw + '\n\n') + plain.render('`</b>`'));
+	}
+	const disabled = markFormulas(new MarkdownIt({ html: true }).use(plugin));
+	check(disabled, 'MATH\n\n<div>$x<b>y$</div>\n\nend</b>', '$a<b>c$', 'INLINE(a<b>c)');
 });
 
 for (const [open, close, mode] of [

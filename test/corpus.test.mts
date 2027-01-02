@@ -10,13 +10,14 @@ import { after, test } from 'node:test';
 import mdIt from 'markdown-it';
 import mdk from '@vscode/markdown-it-katex';
 import { defaultTreeAdapter, type DefaultTreeAdapterTypes, html, Parser, parseFragment, serialize, TokenizerMode } from 'parse5';
-import { checkCompatibility, commonMarkExamples, mainPlugin } from './compatibility.mts';
+import { checkCompatibility, commonMarkExamples, mainPlugin, markFormulas } from './compatibility.mts';
 
 const plain = mdIt({ html: true, linkify: true });
 const md = mdIt({ html: true, linkify: true }).use(mdk, {
 	enableMathInlineInHtml: true, enableMathBlockInHtml: true, enableLatexDelimiters: true
 });
 md.renderer.rules.math_inline = (tokens, i) => `MATH(${tokens[i].content})`;
+const upstream = process.env.KATEX_TEST_FIXTURES;
 let cases = 0;
 after(t => t.diagnostic(`${cases} Markdown, HTML and programming-dollar controls`));
 
@@ -27,18 +28,76 @@ function literal(source: string) {
 	cases++;
 }
 
-test('nested images and all CommonMark reference styles preserve formula text', () => {
-	for (const formula of ['$x$', '$$x$$', '<span>$x$</span>', '\\(x\\)', '\\[x\\]', '\\$x\\$', '$x & y$', '$x_{i}$']) {
-		for (const label of [formula, `graph ${formula}`, `*plot* ${formula} **here**`]) {
-			for (const image of [
-				`![${label}](image.png "caption")`, `[![${label}](image.png)](url)`,
-				`![outer ![${label}](inner.png)](outer.png)`, `![${label}][ref]\n\n[ref]: plot.png`,
-				`![${label}][]\n\n[${label}]: plot.png`, `![${label}]\n\n[${label}]: plot.png`
-			]) {
-				literal(image);
+for (const [syntax, formulas] of [
+	['dollar', ['$x$', '$$x$$', '<span>$x$</span>', '\\$x\\$', '$x & y$', '$x_{i}$']],
+	['LaTeX', ['\\(x\\)', '\\[x\\]']]
+] as const) {
+	test(`nested images and all CommonMark reference styles preserve ${syntax} formula text`, () => {
+		for (const formula of formulas) {
+			for (const label of [formula, `graph ${formula}`, `*plot* ${formula} **here**`]) {
+				for (const image of [
+					`![${label}](image.png "caption")`, `[![${label}](image.png)](url)`,
+					`![outer ![${label}](inner.png)](outer.png)`, `![${label}][ref]\n\n[ref]: plot.png`,
+					`![${label}][]\n\n[${label}]: plot.png`, `![${label}]\n\n[${label}]: plot.png`
+				]) {
+					literal(image);
+				}
+			}
+		}
+	});
+	if (upstream) {
+		test(`insert ${syntax} formulas into upstream CommonMark image descriptions`, () => {
+			let images = 0;
+			for (const { markdown } of commonMarkExamples(upstream)) {
+				const marked = markdown.replace('![', '![MARKER ');
+				if (!/alt="[^"]*MARKER/.test(plain.render(marked))) {
+					continue;
+				}
+				images++;
+				for (const formula of formulas) {
+					literal(marked.replace('MARKER', () => formula));
+				}
+			}
+			assert.ok(images, 'Missing upstream image examples');
+		});
+	}
+}
+
+test('math in nested image labels decodes HTML entities once without leaking context', () => {
+	for (const image of ['![<span>LABEL</span>](img)', '![outer ![<i>LABEL</i>](img)](other)']) {
+		const source = image.replace('LABEL', '$x &amp;lt; y$');
+		const expected = plain.render(image).replace('LABEL', '$x &amp;lt; y$');
+		assert.equal(md.render(`${source}\n\n$z &lt; y$`), expected + '<p>MATH(z &lt; y)</p>\n', source);
+	}
+});
+
+test('Markdown rules do not reinterpret TeX inside formulas in prose, links, tables or formatting', t => {
+	const options = { html: true, linkify: true, typographer: true };
+	const stock = mdIt(options);
+	const parser = markFormulas(mdIt(options).use(mdk, { enableLatexDelimiters: true }));
+	const baseline = mainPlugin && markFormulas(mdIt(options).use(mainPlugin));
+	let probes = 0;
+	for (const template of [
+		'Before PROBE after', '# Before PROBE', 'Before PROBE\n===', '> Before PROBE', '- Before PROBE', '> 1. Before PROBE',
+		'| Label | PROBE |\n|---|---|', 'Before **PROBE** and _next_', 'Before ~~PROBE~~ and `code`',
+		'[before PROBE](url "title")', '[before PROBE][ref]\n\n[ref]: url', 'Before <span>PROBE</span>'
+	]) {
+		for (const tex of [
+			'x_1+\\frac{a}{b}', '\\text{a *b* [c](d) `e` -- ...}', '\\text{https://example.org}', 'a\\,b \\le c',
+			'\\sqrt[3]{1+x^2}', 'x + \\$5', '\\begin{matrix}a&b\\\\c&d\\end{matrix}', 'x^{2^{3}}', '\\text{a \\& b}'
+		]) {
+			for (const [open, close, mode] of [['$', '$', 'INLINE'], ['$$', '$$', 'DISPLAY'], ['\\(', '\\)', 'INLINE'], ['\\[', '\\]', 'DISPLAY']]) {
+				const source = template.replace('PROBE', () => open + tex + close);
+				const actual = parser.render(source);
+				assert.equal(actual, stock.render(template).replace('PROBE', () => `${mode}(${tex})`), source);
+				if (baseline && open.startsWith('$') && !template.includes('<span>')) {
+					assert.equal(actual, baseline.render(source), `main: ${source}`);
+				}
+				probes++;
 			}
 		}
 	}
+	t.diagnostic(`${probes} Markdown and TeX combinations`);
 });
 
 test('tag names, attribute ordering and quoted values protect literal dollars', () => {
@@ -366,6 +425,76 @@ test('ancestor end tags cannot release protected descendants across HTML scope b
 	}
 });
 
+const headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+
+test('numbered heading closes respect scope barriers and reconstructed formatting', () => {
+	for (const open of headings) {
+		checkScope(`<${open}><pre>literal</${open}>\n\nPROBE`);
+		for (const close of headings) {
+			checkScope(`<${open}><code>literal</${close}>\n\nPROBE`);
+			for (const barrier of ['object', 'applet', 'marquee', 'table><tr><td', 'table><caption', 'template']) {
+				checkScope(`<${open}><${barrier}><pre>literal</${close}>\n\nPROBE`);
+			}
+		}
+	}
+});
+
+test('any numbered end tag closes the nearest heading in scope, not its exact-name ancestor', () => {
+	const failures: string[] = [];
+	for (const open of headings) {
+		for (const close of headings) {
+			for (const outer of ['', `<${close}><section>`]) {
+				const source = `${outer}<${open}><pre>literal</${close}>\n\n$z &lt; y$`;
+				const formulas = md.parse(source, {}).flatMap(t => t.children ?? t).filter(t => t.tag === 'math');
+				if (formulas.length !== 1 || formulas[0].content !== (outer ? 'z < y' : 'z &lt; y')) {
+					failures.push(source);
+				}
+			}
+		}
+	}
+	assert.equal(failures.length, 0, failures[0]);
+});
+
+// Current HTML in-body rules differ from parse5's older "in select" insertion mode.
+for (const [transition, tags, inside] of [
+	['ordinary children', ['<textarea>literal</textarea>', '<button>ok</button>', '<option>another', '<hr>'], true],
+	['explicit end', ['</select>'], false],
+	['implicit end', ['<input>', '<INPUT type=hidden>', '<select>'], false]
+] as const) {
+	test(`entity decoding in Markdown after select: ${transition}`, () => {
+		const failures: string[] = [];
+		for (const tag of tags) {
+			for (const template of ['<div>CONTENT</div>', 'Before CONTENT']) {
+				const source = template.replace('CONTENT', `<select><pre>literal${tag}$z$`);
+				if (md.render(source) !== plain.render(inside ? source : source.replace('$z$', 'MATH(z)'))) {
+					failures.push(source);
+				}
+			}
+		}
+		for (const parser of [mdIt({ html: true }).use(mdk), md]) {
+			for (const child of ['', '<option>', '<optgroup><option>', '<span>']) {
+				for (const tag of tags) {
+					for (const prefix of ['<select>\n', 'Before <select>']) {
+						const source = `${prefix}${child}${tag}\n\n$x &lt; y$`;
+						const formulas = parser.parse(source, {}).flatMap(t => t.children ?? t).filter(t => t.tag === 'math');
+						if (formulas.length !== 1 || formulas[0].content !== (inside ? 'x < y' : 'x &lt; y')) {
+							failures.push(source);
+						}
+					}
+				}
+			}
+		}
+		assert.equal(failures.length, 0, failures[0]);
+	});
+}
+
+test('select is a scope boundary, but respects inner scope boundaries', () => {
+	for (const source of ['<div><select><pre>x</div>$z$', '<h2><select><pre>x</h3>$z$',
+		'<div><select><object><pre>x<input>$z$', '<div><select><template><pre>x<input>$z$']) {
+		assert.equal(md.render(source), plain.render(source), source);
+	}
+});
+
 test('form pointers survive implicit removal and respect template and table boundaries', () => {
 	const inputs = new Set<string>();
 	for (const tag of ['', 'div', 'table', 'object', 'template', 'section']) {
@@ -413,6 +542,15 @@ test('foreign content breaks out at HTML tags but not at integration points', ()
 		const end = `</${point}></svg></annotation-xml></math></div>`;
 		checkScope(`${start}<p>PROBE</p>${end}`);
 		checkScope(`${start}<p>text</p>${end}\n\nPROBE`);
+	}
+});
+
+test('MathML integration points retain their encoding across split attribute lists', () => {
+	for (const encoding of ['text/html', 'application/xhtml+xml', 'TEXT/HTML', 'text/plain']) {
+		const start = `<div><math><annotation-xml encoding="${encoding}"`;
+		for (const gap of [' ', '\n', '\n\n']) {
+			checkScope(`${start}${gap}title="ok"><b>PROBE</b></annotation-xml></math></div>`);
+		}
 	}
 });
 
@@ -658,7 +796,6 @@ interface TokenizerCase {
 	lastStartTag?: string;
 }
 
-const upstream = process.env.KATEX_TEST_FIXTURES;
 if (upstream) {
 	test('HTML tree-construction seeds preserve the context of following Markdown math', () => {
 		const inputs = new Set<string>();
@@ -702,18 +839,39 @@ if (upstream) {
 	test('unmodified CommonMark and markdown-it examples', t => {
 		t.diagnostic(checkCompatibility(upstream));
 	});
-	test('mutate upstream images, start tags, script data and jQuery examples', () => {
-		let images = 0;
-		for (const { markdown } of commonMarkExamples(upstream)) {
-			const marked = markdown.replace('![', '![MARKER ');
-			if (!/alt="[^"]*MARKER/.test(plain.render(marked))) {
+	test('inject all delimiter styles into visible CommonMark text without disturbing surrounding markup', t => {
+		const stock = mdIt('commonmark');
+		const parser = markFormulas(mdIt('commonmark').use(mdk, { enableLatexDelimiters: true }));
+		const baseline = mainPlugin && markFormulas(mdIt('commonmark').use(mainPlugin));
+		let probes = 0;
+		for (const { markdown, example } of commonMarkExamples(upstream)) {
+			if (/[<$]/.test(markdown)) {
 				continue;
 			}
-			images++;
-			for (const formula of ['$x$', '$$x$$', '<span>$x$</span>', '\\(x\\)', '\\$x\\$']) {
-				literal(marked.replace('MARKER', () => formula));
+			for (const word of markdown.matchAll(/\b[a-zA-Z]{2,}\b/g)) {
+				// Punctuation on both sides keeps emphasis flanking and block parsing identical.
+				const marked = markdown.slice(0, word.index) + ':PROBE:' + markdown.slice(word.index! + word[0].length);
+				const tokens = stock.parse(marked, {});
+				if (!tokens.some(t => t.children?.some(c => c.type === 'text' && c.content.includes(':PROBE:')))) {
+					continue;
+				}
+				const reference = stock.renderer.render(tokens, stock.options, {});
+				for (const [formula, expected] of [['$x_1$', 'INLINE(x_1)'], ['$$x_1$$', 'DISPLAY(x_1)'],
+					['\\(x_1\\)', 'INLINE(x_1)'], ['\\[x_1\\]', 'DISPLAY(x_1)']]) {
+					const source = marked.replace('PROBE', () => formula);
+					const actual = parser.render(source);
+					assert.equal(actual, reference.replace('PROBE', expected), `CommonMark ${example}: ${source}`);
+					if (baseline && formula.startsWith('$')) {
+						assert.equal(actual, baseline.render(source), `main, CommonMark ${example}: ${source}`);
+					}
+					probes++;
+				}
 			}
 		}
+		assert.ok(probes);
+		t.diagnostic(`${probes} CommonMark formula insertions`);
+	});
+	test('mutate upstream start tags, script data and jQuery examples', () => {
 		const tags = new Set<string>();
 		const endings = new Set<string>();
 		for (const file of ['test1', 'test2', 'test3', 'test4', 'domjs']) {
@@ -764,7 +922,7 @@ if (upstream) {
 				}
 			}
 		}
-		assert.ok(images && tags.size && endings.size && expressions.size, 'Missing upstream corpus examples');
+		assert.ok(tags.size && endings.size && expressions.size, 'Missing upstream corpus examples');
 		checkCalls(expressions, ['; ']);
 	});
 }

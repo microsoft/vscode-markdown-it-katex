@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import katex from 'katex';
 import MarkdownIt from 'markdown-it';
 import plugin from '@vscode/markdown-it-katex';
@@ -36,6 +37,63 @@ function block(tex: string) {
 function embedded(tex: string) {
 	return `<span class="katex-block">${typeset(tex, true)}</span>`;
 }
+
+test('the five syntax switches compose independently with Markdown HTML enabled and disabled', () => {
+	const tex = '\\begin{equation}e\\end{equation}';
+	const fence = '~~~math\nf\n~~~';
+	const formulas = '$a$ $$b$$ \\(c\\) \\[d\\]';
+	const raw = `<div>${formulas}</div>`;
+	const source = [`Before ${formulas}`, raw, tex, fence, `\`${formulas}\``, '$z$'].join('\n\n');
+	for (const html of [false, true]) {
+		const stock = new MarkdownIt({ html });
+		for (let mask = 0; mask < 32; mask++) {
+			const options = {
+				enableLatexDelimiters: !!(mask & 1), enableBareBlocks: !!(mask & 2), enableFencedBlocks: !!(mask & 4),
+				enableMathInlineInHtml: !!(mask & 8), enableMathBlockInHtml: !!(mask & 16)
+			};
+			const parser = new MarkdownIt({ html }).use(plugin, options);
+			const inline = (inHtml: boolean) => {
+				const single = !inHtml || options.enableMathInlineInHtml;
+				const display = !inHtml || options.enableMathBlockInHtml;
+				return [single ? typeset('a') : '$a$', display ? embedded('b') : '$$b$$',
+					single && options.enableLatexDelimiters ? typeset('c') : inHtml ? '\\(c\\)' : '(c)',
+					display && options.enableLatexDelimiters ? embedded('d') : inHtml ? '\\[d\\]' : '[d]'].join(' ');
+			};
+			const expected = `<p>Before ${inline(false)}</p>\n`
+				+ (html ? `<div>${inline(true)}</div>\n` : `<p>&lt;div&gt;${inline(false)}&lt;/div&gt;</p>\n`)
+				+ (options.enableBareBlocks ? block(tex) : stock.render(tex))
+				+ (options.enableFencedBlocks ? block('f\n') : stock.render(fence))
+				+ stock.render(`\`${formulas}\``) + `<p>${typeset('z')}</p>\n`;
+			assert.equal(parser.render(source), expected, JSON.stringify({ html, ...options }));
+		}
+	}
+});
+
+test('custom KaTeX receives exact TeX and display mode once per rendered formula, not for code or alt text', t => {
+	const renderToString = t.mock.fn(katex.renderToString);
+	const parser = new MarkdownIt().use(plugin, { katex: { ...katex, renderToString }, enableFencedBlocks: true, enableBareBlocks: true });
+	const tex = '\\begin{equation}d\\end{equation}';
+	const source = `$a$ and $$b$$ \`$code$\` ![$alt$](img)\n\n$$c$$\n\nBefore\n${tex}\n\n~~~math\ne\n~~~`;
+	parser.render(source);
+	assert.deepEqual(renderToString.mock.calls.map(({ arguments: [input, options] }) => [input, options?.displayMode]), [
+		['a', false], ['b', true], ['c\n', true], [tex, true], ['e\n', true]
+	]);
+});
+
+test('malformed TeX is escaped, preserves the next formula and respects KaTeX error handling', t => {
+	const tex = `\\unknown{<&>"'}`;
+	const log = t.mock.method(console, 'log', () => {});
+	const strict = new MarkdownIt().use(plugin, { throwOnError: true, enableFencedBlocks: true });
+	for (const source of [`$${tex}$`, `before $$${tex}$$`, `$$${tex}$$`, `~~~math\n${tex}\n~~~`]) {
+		const result = strict.render(`${source}\n\n$z$`);
+		assert.match(result, /katex-error" title="\\unknown\{&lt;&amp;&gt;&quot;&#039;\}\s*">/);
+		assert.ok(result.endsWith(`<p>${typeset('z')}</p>\n`), source);
+	}
+	assert.equal(log.mock.callCount(), 4);
+	const relaxed = new MarkdownIt().use(plugin, { throwOnError: false });
+	assert.equal(relaxed.renderInline('$\\unknown$'), katex.renderToString('\\unknown', { throwOnError: false }));
+	assert.equal(log.mock.callCount(), 4);
+});
 
 test('currency, escaped, empty and unmatched dollars remain Markdown', () => {
 	for (const source of [
@@ -100,6 +158,21 @@ test('single-dollar environments are displayed even when bare parsing is enabled
 	}
 });
 
+test('bare, dollar and bracket displays preserve starred and unstarred AMS environments', () => {
+	const parser = new MarkdownIt().use(plugin, { enableBareBlocks: true, enableLatexDelimiters: true });
+	for (const [environment, body] of [
+		['equation', 'x'], ['gather', 'x\\\\y'], ['align', 'x&=1\\\\y&=2'], ['alignat', '{2}x&=1& y&=2']
+	]) {
+		for (const name of [environment, `${environment}*`]) {
+			const tex = `\\begin{${name}}${body}\\end{${name}}`;
+			assert.equal(parser.render(tex), block(tex), tex);
+			for (const source of [`$$${tex}$$`, `\\[${tex}\\]`]) {
+				assert.equal(parser.render(source), block(tex + '\n'), source);
+			}
+		}
+	}
+});
+
 test('bare blocks are opt-in and can immediately follow prose', () => {
 	const equation = '\\begin{equation}\n2\n\\end{equation}';
 	const source = `start\n\n${equation}\n\nend\n`;
@@ -144,17 +217,108 @@ test('bare displays preserve their parent, adjacent equations and trailing Markd
 	}
 });
 
-test('bare environments in image descriptions preserve TeX and only actual Markdown line breaks', () => {
-	for (const tex of ['\\begin{equation}x\\end{equation}', '\\begin{align}a &= b\\\\c &= d\\end{align}']) {
-		for (const prefix of ['', '\n', 'caption\n', 'caption \n', 'caption  \n', 'caption\\\n', 'caption\\\\\n']) {
-			for (const image of ['![LABEL](plot.png)', '![LABEL][ref]\n\n[ref]: plot.png', '![outer ![LABEL](plot.png)](outer.png)']) {
-				for (const label of [`${prefix}FORMULA`, `${prefix}FORMULA\nFORMULA after`]) {
-					const template = image.replace('LABEL', label);
-					const source = template.replaceAll('FORMULA', tex);
-					assert.equal(bare.render(source), plain.render(template).replaceAll('FORMULA', plain.utils.escapeHtml(tex)), source);
+for (const [kind, prefixes] of [
+	['ordinary and escaped breaks', ['', '\n', 'caption\n', 'caption \n', 'caption\\\n', 'caption\\\\\n']],
+	['two-space hard breaks', ['caption  \n']]
+] as const) {
+	test(`bare environments in image descriptions preserve TeX and ${kind}`, () => {
+		for (const prefix of prefixes) {
+			for (const tex of ['\\begin{equation}x\\end{equation}', '\\begin{align}a &= b\\\\c &= d\\end{align}']) {
+				for (const image of ['![LABEL](plot.png)', '![LABEL][ref]\n\n[ref]: plot.png', '![outer ![LABEL](plot.png)](outer.png)']) {
+					for (const label of [`${prefix}FORMULA`, `${prefix}FORMULA\nFORMULA after`]) {
+						const template = image.replace('LABEL', label);
+						const source = template.replaceAll('FORMULA', tex);
+						assert.equal(bare.render(source), plain.render(template).replaceAll('FORMULA', plain.utils.escapeHtml(tex)), source);
+					}
 				}
 			}
 		}
+	});
+}
+
+for (const [kind, gaps] of [
+	['horizontal whitespace', [['', ''], [' ', '\t'], ['\t ', ' ']]],
+	['line breaks before braces', [['', '\n'], ['\n', ''], ['\n', '\n'], [' \t\n', '\n ']]],
+	['comments before braces', [['% name\n', ''], ['', '% name\n']]]
+] as const) {
+	test(`standalone and embedded bare environments accept TeX ${kind}`, () => {
+		const failures: string[] = [];
+		for (const [begin, end] of gaps) {
+			for (const body of ['x', 'x\\%+y', 'x% \\end{equation}\n+y', '\\begin{split}a&=1\\\\[4pt]\nb&=2\\end{split}']) {
+				const tex = `\\begin${begin}{equation}\n${body}\n\\end${end}{equation}`;
+				const lines = tex.split('\n').length;
+				typeset(tex, true);
+				for (const [prefix, indent] of [['', ''], ['> ', '> '], ['- ', '  '], ['> - ', '>   ']]) {
+					for (const before of ['', 'Before\n']) {
+						const source = prefix + `${before}${tex}\n${tex}`.replaceAll('\n', '\n' + indent) + '\n\n# After';
+						const tokens = bare.parse(source, {});
+						const formulas = tokens.flatMap(t => t.children ?? t).filter(t => t.tag === 'math');
+						const expected = [0, 1].map(i => before ? ['math_inline_bare_block', tex, null]
+							: ['math_block', tex, [i * lines, (i + 1) * lines]]);
+						const heading = 2 * lines + (before ? 2 : 1);
+						if (!isDeepStrictEqual(formulas.map(t => [t.type, t.content, t.map]), expected)
+							|| !tokens.some(t => t.type === 'heading_open' && t.map?.[0] === heading)) {
+							failures.push(source);
+						}
+					}
+				}
+			}
+		}
+		assert.equal(failures.length, 0, failures[0]);
+	});
+}
+
+function checkBareEnvironments(expressions: string[]) {
+	const failures: string[] = [];
+	for (const tex of expressions) {
+		for (const [source, expected] of [[tex, block(tex)], [`Before\n${tex}`, `<p>Before${embedded(tex)}</p>\n`]]) {
+			if (bare.render(source) !== expected) {
+				failures.push(source);
+			}
+		}
+	}
+	assert.equal(failures.length, 0, failures[0]);
+}
+
+test('bare matrix superscripts, subscripts and operators belong to the equation, not the following prose', () => {
+	const matrix = '\\begin{bmatrix}a&b\\\\c&d\\end{bmatrix}';
+	checkBareEnvironments(['^T', '_{i}', '^{T_{x}}', '\\cdot v', ' + y', ' + \\frac{1}{2}', ' + \\frac {1} {2}',
+		' + \\sqrt {x}', ' + \\sqrt[3]{x}', ' + \\mathbf {x}', '^{\\{a\\}}', ` + ${matrix}`, `${matrix} = 11`,
+		' + \\frac12', ' + \\frac 1 2', ' + \\frac{x}2', ' + \\sqrt[3]x', ' + \\mathbf x', ' = 2x',
+		' + \\left(a+b\\right)', ' + \\sum_{i=1}^n x_i']
+		.map(suffix => matrix + suffix));
+	checkBareEnvironments([`${matrix}.`, `${matrix}^T,`, `${matrix}${matrix} = 11.`]);
+	assert.equal(bare.render(`Before\n${matrix}, then $z$`), `<p>Before${embedded(matrix)}, then ${typeset('z')}</p>\n`);
+	assert.equal(bare.render(`Before\n${matrix}.  \nNext`), `<p>Before${embedded(`${matrix}.`)}<br>\nNext</p>\n`);
+	for (const suffix of [' + 2nd example', ' + 22nd example', ' + \\frac{1}', ' + \\sqrt[3]', ' + \\frac 1 after']) {
+		assert.equal(bare.render(matrix + suffix), `<p>${embedded(matrix)}${suffix}</p>\n`);
+	}
+	assert.equal(bare.render(`${matrix} + \\frac12 after $y$`), `<p>${embedded(`${matrix} + \\frac12`)} after ${typeset('y')}</p>\n`);
+	assert.equal(bare.render(`${matrix}% $y$ **note**`), block(`${matrix}% $y$ **note**\n`));
+	assert.equal(bare.render(`Before\n${matrix}% $y$\n$z$`), `<p>Before${embedded(`${matrix}% $y$\n`)}\n${typeset('z')}</p>\n`);
+	for (const suffix of ['^{unfinished', '^{x\\\nnext}', ' + {x $y$']) {
+		assert.equal(bare.render(matrix + suffix), md.render(`MATRIX${suffix}`).replace('MATRIX', () => embedded(matrix)));
+	}
+});
+
+test('verbatim TeX inside bare equations cannot start comments or open or close environments', () => {
+	checkBareEnvironments(['\\verb|%|', '\\verb*+%+', '\\verb|\\end{equation}|', '\\verb`\\begin{x}`']
+		.map(body => `\\begin{equation}${body}\\end{equation}`));
+});
+
+test('bare commands respect Markdown indentation, container ends and non-TeX whitespace', () => {
+	const tex = '\\begin{equation}x\\end{equation}';
+	const lazy = '> \\begin{matrix}\na&b\\\\\n> - c&d\n> \\end{matrix}';
+	assert.equal(bare.render(lazy), `<blockquote>\n${block('\\begin{matrix}\na&b\\\\\n- c&d\n\\end{matrix}')}</blockquote>\n`);
+	for (const indent of [' ', '  ', '   ']) {
+		assert.equal(bare.render(indent + tex), block(tex));
+	}
+	for (const body of ['    ' + tex, '\t' + tex, '> \\begin{equation}x\n\n\\end{equation}',
+		'- \\begin{equation}x\n- \\end{equation}', '\\begin{equation}x\\end\n# Title\n{equation}',
+		'\\begin{equation}x\\end\u00a0{equation}', '\\begin{equation}x\\end\u2003{equation}',
+		'\\begin%{\n> {matrix}x\\end{matrix}', '\\begin{matrix}x % \\end{matrix}\n\n# Heading\n\n~~~\n\\end{matrix}\n~~~']) {
+		const source = `${body}\n\n# After\n\n$z$`;
+		assert.equal(bare.render(source), md.render(source), source);
 	}
 });
 
@@ -206,6 +370,20 @@ test('math fences preserve line breaks and leave ordinary code alone', () => {
 	}
 	const code = 'start\n```\nf(x) = 2*x\n```\nend\n';
 	assert.equal(fenced.render(code), plain.render(code));
+});
+
+test('only a complete math info string overrides the host fence renderer', () => {
+	const parser = new MarkdownIt();
+	parser.renderer.rules.fence = (tokens, i) => `CODE(${tokens[i].info}:${tokens[i].content})\n`;
+	parser.use(plugin, { enableFencedBlocks: true });
+	for (const marker of ['```', '~~~~']) {
+		for (const info of ['math', ' Math ', '\tMATH']) {
+			assert.equal(parser.render(`${marker}${info}\nx\n${marker}`), block('x\n'));
+		}
+		for (const info of ['', 'latex', 'maths', 'math title', 'js']) {
+			assert.equal(parser.render(`${marker}${info}\n$x$\n${marker}`), `CODE(${info}:$x$\n)\n`);
+		}
+	}
 });
 
 test('inline and display math preserve list markup and intervening Markdown', () => {

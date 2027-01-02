@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import localKatex from 'katex';
+import type ParserInline from 'markdown-it/lib/parser_inline';
 import type * as StateBlock from 'markdown-it/lib/rules_block/state_block';
 import type * as StateInline from 'markdown-it/lib/rules_inline/state_inline';
 import type * as Token from 'markdown-it/lib/token';
@@ -49,6 +50,9 @@ function programmingDollars(src: string, content: string, close: number): boolea
     if (content.startsWith('#') || (/^[?@]\s/.test(content) && /\s$/.test(content))) {
         return true;
     }
+    if (content[0] !== '.' && content[0] !== '(' && !/[\s"'=]$/.test(content)) {
+        return false;
+    }
     // Require evidence on both sides of the separator. A closing dollar in
     // "$ f' $?" or "$.x$?" is not itself a shell parameter.
     programmingCloser.lastIndex = close;
@@ -71,7 +75,7 @@ function matchMath(src: string, pos: number) {
     const display = src[pos + 1] === (dollar ? '$' : '[');
     const markup = dollar ? (display ? '$$' : '$') : (display ? '\\[' : '\\(');
     const close = dollar ? markup : (display ? '\\]' : '\\)');
-    if (!src.startsWith(markup, pos) || isEscaped(src, pos)) {
+    if ((!dollar && !src.startsWith(markup, pos)) || isEscaped(src, pos)) {
         return;
     }
     if (dollar) {
@@ -167,20 +171,30 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     }
     const indent = mode === 'list' ? state.listIndent : state.blkIndent;
     let next = start + 1;
+    let outdent: number | undefined;
     let last: string | undefined;
     for (; next < end; next++) {
+        const line = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
         // Markdown-it marks lazy blockquote continuations with negative indentation.
         if (!state.isEmpty(next) && state.sCount[next] >= 0 && state.sCount[next] < indent) {
-            break;
+            // Allow an outdented body only for a complete display in this
+            // list. An unfinished one must not consume a sibling or heading.
+            if (state.listIndent < 0 || state.sCount[next] < state.listIndent
+                || /^(?:(?:[-+*]|\d{1,9}[.)]|#{1,6})(?:[ \t]|$)|```|~~~|>)/.test(line)) {
+                break;
+            }
+            outdent ??= next;
         }
-        const line = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
         const index = findClosing(line, 0, markup, close);
         if (index === nestedOpener) {
             return;
         }
         if (index !== -1) {
-            if (bracket && line.slice(index + 2).trim()) {
-                return;
+            if ((bracket || outdent !== undefined) && line.slice(index + 2).trim()) {
+                if (bracket) {
+                    return;
+                }
+                break;
             }
             last = line.slice(0, index);
             break;
@@ -197,6 +211,9 @@ function readDisplay(state: StateBlock, start: number, end: number, latex: boole
     }
     if (last === undefined && (bracket || mode === 'list')) {
         return;
+    }
+    if (last === undefined && outdent !== undefined) {
+        next = outdent;
     }
     if (mode === 'probe' && !bracket) {
         return true;
@@ -245,7 +262,14 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
                 let display = readDisplay(state, line, end, latex, 'list');
                 if (display) {
                     state.parentType = parent;
-                    state.md.block.tokenize(state, start, line);
+                    // Older paragraph rules consult lineMax even in a nested tokenize call.
+                    const limit = state.lineMax;
+                    state.lineMax = line;
+                    try {
+                        state.md.block.tokenize(state, start, line);
+                    } finally {
+                        state.lineMax = limit;
+                    }
                     do {
                         pushDisplay(state, line, display);
                         line = state.line;
@@ -267,45 +291,139 @@ function listDisplay(state: StateBlock, start: number, end: number, latex: boole
 
 const environmentEnds = new WeakMap<StateBlock | StateInline, Map<number, number>>();
 
-// Index once per input so a run of unmatched openers never rescans the suffix.
-function environmentEnd(state: StateBlock | StateInline, start: number): number | undefined {
-    let ends = environmentEnds.get(state);
-    if (!ends) {
-        ends = new Map();
-        const stack: { name: string; start: number }[] = [];
-        const commands = /\\[\\%]|%[^\n]*|\\(begin|end)[ \t]*\{([^{}\n]+)\}/g;
-        let match;
-        while ((match = commands.exec(state.src))) {
-            if (!match[1]) {
-                continue;
+// Index once per input. Verbatim spans, escaped backslashes and comments
+// cannot open or close an environment. A block still contains quote prefixes.
+function indexEnvironments(src: string, block: boolean) {
+    const ends = new Map<number, number>();
+    const stack: { name: string; start: number }[] = [];
+    const commands = /\\[\\%]|%[^\n]*|\\verb(?:\*([^\n]).*?\1|([^a-zA-Z*\n]).*?\2)|\\(begin|end)(?![a-zA-Z])|^[ \t>]*(?:#{1,6}(?=[ \t\n]|$)|```|~~~)/gm;
+    const argument = block
+        ? /[ \t]*(?:(?:%[^\n]*)?\n[ \t>]*)*\{([^{}\n]+)\}/y
+        : /[ \t]*(?:(?:%[^\n]*)?\n[ \t]*)*\{([^{}\n]+)\}/y;
+    let match;
+    while ((match = commands.exec(src))) {
+        if (!match[3]) {
+            // A later heading or fence starts a new Markdown block. Forget
+            // all pending openers together rather than walking each range.
+            if (block && match[0][0] !== '\\' && match[0][0] !== '%') {
+                stack.length = 0;
             }
-            const name = match[2].trim();
-            if (match[1] === 'begin') {
-                stack.push({ name, start: match.index });
-            } else {
-                const opener = stack.pop();
-                if (opener?.name === name) {
-                    ends.set(opener.start, commands.lastIndex);
-                } else {
-                    stack.length = 0;
-                }
+            continue;
+        }
+        argument.lastIndex = commands.lastIndex;
+        const arg = argument.exec(src);
+        if (!arg) {
+            continue;
+        }
+        commands.lastIndex = argument.lastIndex;
+        const name = arg[1].trim();
+        if (match[3] === 'begin') {
+            stack.push({ name, start: match.index });
+        } else if (stack.at(-1)?.name === name) {
+            ends.set(stack.pop()!.start, commands.lastIndex);
+        } else {
+            stack.length = 0;
+        }
+    }
+    return ends;
+}
+
+const operator = /[ \t]*(?:[_^+=-]|\\(?:cdot|times|pm|mp|div|otimes)(?![a-zA-Z])|(?=\\begin))[ \t]*/y;
+const operand = /[ \t]*(\\[a-zA-Z]+|[a-zA-Z](?![a-zA-Z])|\d+(?:\.\d+)?(?!\d|[a-zA-Z]{2})|[{(])/y;
+const rootIndex = /[ \t]*\[/y;
+const lineEnd = /([.,;:]?)[ \t]*(%[^\n]*)?(?=\n|$)/y;
+
+function groupEnd(src: string, pos: number, open: string, close: string) {
+    let depth = 1;
+    while (depth) {
+        const ch = src[pos++];
+        if (!ch || ch === '\n' || ch === '$') {
+            return;
+        }
+        if (ch === '\\') {
+            if (src[pos++] === '\n') {
+                return;
+            }
+        } else if (ch === open) {
+            depth++;
+        } else if (ch === close) {
+            depth--;
+        }
+    }
+    return pos;
+}
+
+// An unbraced TeX argument can be a single token: \frac12, \sqrt x.
+// Reject the whole continuation if it would leave a command incomplete.
+function operandEnd(src: string, pos: number, ends: Map<number, number>): number | undefined {
+    let required = 1;
+    while (pos < src.length) {
+        operand.lastIndex = pos;
+        const atom = operand.exec(src)?.[1];
+        if (!atom || atom === '\\end' || (!required && atom === '(' && src[pos] !== '(')) {
+            break;
+        }
+        let next: number | undefined = operand.lastIndex;
+        if (atom === '\\begin') {
+            next = ends.get(next - atom.length);
+        } else if (atom === '{' || atom === '(') {
+            next = groupEnd(src, next, atom, atom === '{' ? '}' : ')');
+        } else if (atom === '\\sqrt') {
+            rootIndex.lastIndex = next;
+            if (rootIndex.test(src)) {
+                next = groupEnd(src, rootIndex.lastIndex, '[', ']');
             }
         }
+        if (!next) {
+            return;
+        }
+        required = Math.max(0, required - (/^\d/.test(atom) ? atom.length : 1));
+        if (/^\\(?:[dt]?(?:frac|binom)|overset|underset)$/.test(atom)) {
+            required += 2;
+        } else if (/^\\(?:sqrt|math[a-z]+|text|left|vec|hat|bar)$/.test(atom)) {
+            required++;
+        }
+        pos = next;
+    }
+    return required ? undefined : pos;
+}
+
+function environmentEnd(state: StateBlock | StateInline, start: number) {
+    let ends = environmentEnds.get(state);
+    if (!ends) {
+        ends = indexEnvironments(state.src, 'bMarks' in state);
         environmentEnds.set(state, ends);
     }
-    return ends.get(start);
+    let end = ends.get(start);
+    if (end === undefined) {
+        return;
+    }
+    while (end < state.src.length && state.src[end] !== '\n') {
+        operator.lastIndex = end;
+        if (!operator.test(state.src)) {
+            break;
+        }
+        const next = operandEnd(state.src, operator.lastIndex, ends);
+        if (!next) {
+            break;
+        }
+        end = next;
+    }
+    // Punctuation belongs to the display only at the end of the line.
+    // Preserve a terminator for a trailing TeX comment even at EOF.
+    lineEnd.lastIndex = end;
+    const tail = lineEnd.exec(state.src);
+    const comment = !!tail?.[2];
+    return { end: comment ? lineEnd.lastIndex : end + (tail?.[1].length ?? 0), complete: !!tail, comment };
 }
 
 function blockBareMath(state: StateBlock, start: number, end: number, silent: boolean): boolean {
     const startPos = state.bMarks[start] + state.tShift[start];
-    const startMax = state.eMarks[start];
-    const firstLine = state.src.slice(startPos, startMax);
-
-    const beginMatch = firstLine.match(/^\s*\\begin\s*\{([^{}]+)\}/);
-    if (!beginMatch) {
+    if (!state.src.startsWith('\\begin', startPos)) {
         // A bare equation following prose is parsed inline. Its protected closer
         // can occur in a later paragraph, where '>' would start a blockquote.
-        if (firstLine.startsWith('</') && closesProtectedHtml(state, firstLine, start, end) === 'split') {
+        if (state.src.startsWith('</', startPos) && state.src.includes('\\begin')
+            && closesProtectedHtml(state, state.src.slice(startPos, state.eMarks[start]), start, end) === 'split') {
             if (!silent) {
                 pushDisplay(state, start, { literal: true, next: start + 2 });
             }
@@ -325,8 +443,9 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         }
     }
 
+    // Reject trailing prose before traversing nested environments.
     const close = environmentEnd(state, startPos);
-    if (!close || close > state.eMarks[end - 1]) {
+    if (!close?.complete || close.end > state.eMarks[end - 1]) {
         return false;
     }
     if (silent) {
@@ -337,9 +456,8 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         const pos = state.bMarks[next] + state.tShift[next];
         const max = state.eMarks[next];
 
-        if (pos < max && state.tShift[next] < state.blkIndent) {
-            // non-empty line with negative indent should stop the list:
-            break;
+        if (pos < max && state.sCount[next] >= 0 && state.sCount[next] < state.blkIndent) {
+            return false;
         }
 
         const line = state.src.slice(pos, max);
@@ -351,12 +469,14 @@ function blockBareMath(state: StateBlock, start: number, end: number, silent: bo
         if (boundary) {
             return false;
         }
-        if (close <= max) {
-            if (state.src.slice(close, max).trim()) {
+        if (close.end <= max) {
+            const content = (start === next ? line : state.getLines(start, next + 1, state.blkIndent, false)).trim();
+            // Only the current Markdown container knows which '>' prefixes
+            // actually belonged to a quote rather than to the equation.
+            if (next > start && /\n[ \t]*>/.test(content) && !indexEnvironments(content, false).has(0)) {
                 return false;
             }
-            const content = (state.getLines(start, next, state.tShift[start], true) + line).trim();
-            pushDisplay(state, start, { markup: '$$', next: next + 1, content });
+            pushDisplay(state, start, { markup: '$$', next: next + 1, content: close.comment ? content + '\n' : content });
             return true;
         }
     }
@@ -372,14 +492,15 @@ function inlineBareBlock(state: StateInline, silent: boolean): boolean {
         return false;
     }
     const close = environmentEnd(state, start);
-    if (!close || close > state.posMax) {
+    if (!close || close.end > state.posMax) {
         return false;
     }
     if (!silent) {
-        const token = pushInlineMath(state, 'math_inline_bare_block', state.src.slice(state.pos, start), state.src.slice(start, close));
+        const content = state.src.slice(start, close.end);
+        const token = pushInlineMath(state, 'math_inline_bare_block', state.src.slice(state.pos, start), close.comment ? content + '\n' : content);
         token.block = true;
     }
-    state.pos = close;
+    state.pos = close.end;
     return true;
 }
 
@@ -409,20 +530,12 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
             state.src[state.pos] === '\\' && inlineMath(state, silent, latex));
     }
     if (enableBareBlocks) {
-        md.inline.ruler.before('text', 'math_inline_bare_block', inlineBareBlock);
+        md.inline.ruler.before('newline', 'math_inline_bare_block', inlineBareBlock);
     }
 
-    const bareBlocks = new WeakMap<StateBlock, boolean>();
     md.block.ruler.after('blockquote', 'math_block', (state, start, end, silent) => {
-        if (enableBareBlocks) {
-            let possible = bareBlocks.get(state);
-            if (possible === undefined) {
-                possible = state.src.includes('\\begin');
-                bareBlocks.set(state, possible);
-            }
-            if (possible && blockBareMath(state, start, end, silent)) {
-                return true;
-            }
+        if (enableBareBlocks && blockBareMath(state, start, end, silent)) {
+            return true;
         }
         const display = readDisplay(state, start, end, latex, silent ? 'probe' : 'block');
         if (!display) {
@@ -499,6 +612,19 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
     // Markdown-it skips unknown tokens when turning image descriptions into
     // plain text. Preserve the source, not the typeset HTML, including in nested images.
     const renderInlineAsText = md.renderer.renderInlineAsText;
+    const altMarkers = new Map<string, Token[]>();
+    function markerTokens(source: string) {
+        let tokens = altMarkers.get(source);
+        if (!tokens) {
+            // Hosts differ on escaped punctuation and hard breaks in alt text.
+            // Use only native rules, never rerun plugins on the equation.
+            const Inline = md.inline.constructor as typeof ParserInline;
+            tokens = [];
+            new Inline().parse(source, md, {}, tokens);
+            altMarkers.set(source, tokens);
+        }
+        return tokens;
+    }
     md.renderer.renderInlineAsText = function (tokens, options, env) {
         let text = '';
         let start = 0;
@@ -506,18 +632,21 @@ function markdownItKatex(md: import('markdown-it'), options?: MarkdownKatexOptio
             const { type, markup, content } = tokens[i];
             if (type === 'math_inline' || type === 'math_inline_block' || type === 'math_inline_bare_block') {
                 text += renderInlineAsText.call(this, tokens.slice(start, i), options, env);
-                // Markdown-it omits escaped punctuation in image descriptions.
                 if (type === 'math_inline_bare_block') {
                     if (markup) {
                         let end = text.length;
                         while (text[end - 1] === ' ') {
                             end--;
                         }
-                        text = text.slice(0, end) + markup;
+                        const breakSource = text.length - end >= 2 ? '  \n' : '\n';
+                        text = text.slice(0, end) + renderInlineAsText.call(this, markerTokens(breakSource), options, env);
                     }
                     text += content;
+                } else if (markup === '\\(' || markup === '\\[') {
+                    text += renderInlineAsText.call(this, markerTokens(markup), options, env) + content
+                        + renderInlineAsText.call(this, markerTokens(markup === '\\(' ? '\\)' : '\\]'), options, env);
                 } else {
-                    text += markup.startsWith('$') ? markup + content + markup : content;
+                    text += markup + content + markup;
                 }
                 start = i + 1;
             }

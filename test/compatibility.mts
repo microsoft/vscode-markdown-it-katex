@@ -13,6 +13,13 @@ import plugin from '@vscode/markdown-it-katex';
 const baseline = process.env.KATEX_TEST_BASELINE;
 export const mainPlugin: typeof plugin | undefined = baseline ? createRequire(import.meta.url)(path.resolve(baseline)).default : undefined;
 
+// Compare the TeX, display mode and surrounding Markdown independently of KaTeX's layout and main's wrappers.
+export function markFormulas(md: MarkdownIt) {
+	md.renderer.rules.math_inline = (tokens, i) => `INLINE(${tokens[i].content})`;
+	md.renderer.rules.math_block = md.renderer.rules.math_inline_block = (tokens, i) => `DISPLAY(${tokens[i].content})`;
+	return md;
+}
+
 interface FixtureFile {
 	file: string;
 	fixtures: { first: { text: string; range: number[] } }[];

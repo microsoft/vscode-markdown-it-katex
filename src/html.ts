@@ -30,6 +30,11 @@ const rawTextClosers = new Map(rawTextNames.map(name => [name, new RegExp(`</${n
 const scriptMarker = /<!(?=--)|<\/?script(?=[\t\n\f\r />])|>/gi;
 const protectedNames = `code|pre|svg|math|plaintext|script|${rawTextNames.join('|')}`;
 const protectedTag = new RegExp(`<(?:${protectedNames})(?=[\\s/>])`, 'i');
+// A complete literal run containing neither math nor Markdown boundaries
+// cannot protect a later formula. Avoid tracking HTML just for these runs.
+const simpleLiteral = /(code|pre)>(?:[^<$`\\\]|\n!]|!(?!\[)|\](?![[(]))*<\/\1>/;
+const simpleBlock = new RegExp(`^<${simpleLiteral.source}\\s*$`, 'i');
+const needsProtection = new RegExp(`<(?!${simpleLiteral.source})(?:${protectedNames})(?=[\\s/>])`, 'i');
 const protectedName = new RegExp(`^(?:${protectedNames})$`);
 const splitProtectedClose = new RegExp(`</(?:${protectedNames})\\s*$`, 'i');
 const bogusCommentEnd = />/;
@@ -61,8 +66,9 @@ const rawLookahead = new RegExp(markup);
 const voidName = /area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr/;
 const voidTag = new RegExp(`^(?:${voidName.source})$`);
 const paragraphEnd = /^(?:address|article|aside|blockquote|center|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|li|listing|main|menu|nav|ol|p|plaintext|pre|search|section|summary|table|ul|xmp)$/;
-const paragraphScope = /^(?:p|applet|button|caption|marquee|object|table|td|th|template)$/;
+const paragraphScope = /^(?:p|applet|button|caption|marquee|object|select|table|td|th|template)$/;
 const heading = /^h[1-6]$/;
+const headings = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
 const definition = /^d[dt]$/;
 const formatting = /^(?:a|b|big|code|em|font|i|nobr|s|small|strike|strong|tt|u)$/;
 const formattingBoundary = /^(?:applet|caption|marquee|object|td|th|template)$/;
@@ -73,10 +79,11 @@ const foreignBreakout = /^(?:b|big|blockquote|body|br|center|code|dd|div|dl|dt|e
 const svgIntegration = /^:(?:desc|foreignobject|title)$/;
 const mathIntegration = /^:(?:mi|mo|mn|ms|mtext)$/;
 
-// Only these two foreign-content decisions depend on attributes. Skip over
-// complete values so e.g. title="color" does not make a font tag break out.
+const attributes = /([^\s/=<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
+
+// Skip complete values so title="color" does not make a font tag break out.
 function foreignAttributes(name: string, source: string): boolean {
-    for (const match of source.matchAll(/([^\s/=<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g)) {
+    for (const match of source.matchAll(attributes)) {
         const attr = match[1].toLowerCase();
         if (name === 'font' && /^(?:color|face|size)$/.test(attr)) {
             return true;
@@ -88,6 +95,17 @@ function foreignAttributes(name: string, source: string): boolean {
     return false;
 }
 
+function formattingKey(name: string, source: string): string {
+    const values = new Map<string, string>();
+    for (const match of source.matchAll(attributes)) {
+        const attr = match[1].toLowerCase();
+        if (!values.has(attr)) {
+            values.set(attr, decodeHTMLAttribute(match[2] ?? match[3] ?? match[4] ?? ''));
+        }
+    }
+    return values.size ? name + JSON.stringify([...values].sort(([a], [b]) => a.localeCompare(b))) : name;
+}
+
 const blockContexts = new WeakMap<StateBlock, { html: HtmlContext; next: number }>();
 type InlineContext = {
     html: HtmlContext;
@@ -95,6 +113,8 @@ type InlineContext = {
     initialTags?: TagStack;
     advance?: () => void;
     needsProtection: boolean;
+    pairing?: boolean;
+    lastTag?: number;
     pendingFormatting?: Token[];
 };
 const inlineContexts = new WeakMap<Token[], InlineContext>();
@@ -132,13 +152,7 @@ export function closesProtectedHtml(state: StateBlock, line: string, index: numb
             // open an element, without running stateful inline plugins twice.
             const inline = new state.md.inline.State(token.content, state.md, state.env, []);
             inline.pos = pos;
-            while (inline.pos < inline.posMax) {
-                const start = inline.pos;
-                state.md.inline.skipToken(inline);
-                if (inline.src[start] === '<' && inline.pos > start + 1) {
-                    context.html.scan(inline.src.slice(start, inline.pos));
-                }
-            }
+            walkInline(inline, context.html);
         } else if (context.html.protected && token.type === 'math_block') {
             const source = blockSource.get(token);
             if (source !== undefined) {
@@ -220,7 +234,7 @@ export function trackFormatting(state: StateInline, silent: boolean): boolean {
     if (context) {
         // Link labels have their own delimiter list and end position.
         let run = formattingRuns.get(state.delimiters);
-        if (!run && (context.html.foreign || !context.html.protected)) {
+        if (!run && (context.html.foreign || (!context.html.protected && (context.lastTag ??= state.src.lastIndexOf('<')) > state.pos))) {
             run = resolveFormatting(state);
             formattingRuns.set(state.delimiters, run);
         }
@@ -295,6 +309,9 @@ const htmlNames = [
     'table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|tt|ul|var|video|xmp',
 ].join('|');
 const angle = new RegExp(`<(?!(?:${htmlNames})[ \\t]*>)[a-z][a-z0-9]*[ \\t]*>`, 'i');
+const angleCloser = new RegExp(`</(?!(?:${htmlNames})${tagBoundary.source})([a-z][a-z0-9]*)(?=${tagBoundary.source})`, 'i');
+const angleClosers = new RegExp(angleCloser, 'ig');
+const angles = new RegExp(angle, 'ig');
 const angleAt = new RegExp(angle, 'iy');
 // These are valid tokenizer names too, but in a formula prefer operands
 // with subscripts, operators or TeX commands over an attribute-free tag.
@@ -306,6 +323,32 @@ const inlineTag = new RegExp(`(?!${angle.source})${inlineMarkup.source}`, 'i');
 const inlineMarkupAt = new RegExp(inlineMarkup, 'iy');
 const rawBoundary = new RegExp(`(?!${angle.source}|${operand.source})(?:${markup.source})`, 'gi');
 const inlinePairs = new WeakMap<StateInline, TagPairs>();
+
+// A single end tag belonging to the enclosing formatting cannot claim
+// an angle inside it. Anchors are different: another link can close them.
+function hasFreeCloser(src: string): boolean {
+    return src.includes('</') && (src[0] !== '<' || !/^<([bisu])>[^]*<\/\1\s*>$/i.test(src) || src.indexOf('</') !== src.lastIndexOf('</'));
+}
+
+// Check a single following tag or tag pair without allocating a pairing
+// index. Stop at the next tag, not the end of a long run of comparisons.
+function mayPairAngle(src: string, index: number, content: string): boolean {
+    let next = src.indexOf('<', index + 1);
+    if (next >= 0 && src[next + 1] !== '/') {
+        next = src.indexOf('<', next + 1);
+    }
+    if (next < 0) {
+        return false;
+    }
+    if (src.indexOf('<', next + 1) >= 0) {
+        return true;
+    }
+    if (src[next + 1] !== '/' || !hasFreeCloser(src)) {
+        return false;
+    }
+    const close = angleCloser.exec(src.slice(next));
+    return !!close && content.toLowerCase().includes('<' + close[1].toLowerCase());
+}
 
 function crossesInlineTag(src: string, start: number, math: MathMatch): boolean {
     if (inlineTag.test(math.content)) {
@@ -328,25 +371,94 @@ function angleName(src: string, index: number): string | undefined {
     return angleAt.exec(src)?.[0].slice(1, -1).trimEnd().toLowerCase();
 }
 
-type AngleFormula = { end: number; tags: string[] };
+type AngleFormula = { end: number; tags: string[]; paired: Set<number> };
+type Candidates = Map<string, AngleFormula[]>;
 
-// Keep offsets and visible link labels. Neither tags nor math delimiters in
-// code spans, images, destinations or titles participate in pairing.
-function maskInlineSyntax(inline: StateInline): string {
+// Pair a closer with a real opener first, then the nearest ambiguous formula.
+// Rejecting one angle makes its siblings real tags too.
+class AnglePairs {
+    private pending: Candidates = new Map();
+    private readonly scopes: Candidates[] = [];
+    readonly html: HtmlContext;
+
+    constructor(outer?: TagStack) {
+        this.html = new HtmlContext(tag => {
+            if (tag[0] !== '/' || this.html.hasOpen(tag.slice(1))) {
+                return;
+            }
+            const openers = this.pending.get(tag.slice(1));
+            let formula;
+            while ((formula = openers?.pop())) {
+                if (!formula.paired.has(formula.end)) {
+                    formula.paired.add(formula.end);
+                    for (const name of formula.tags) {
+                        this.html.openTag(name);
+                    }
+                    break;
+                }
+            }
+        }, outer, opening => {
+            if (opening) {
+                this.scopes.push(this.pending);
+                this.pending = new Map();
+            } else {
+                this.pending = this.scopes.pop() ?? new Map();
+            }
+        });
+    }
+
+    add(src: string, pos: number, end: number, paired: Set<number>, formattingOnly = false) {
+        const formula: AngleFormula = { end, tags: [], paired };
+        for (let i = pos; i >= 0 && i < end; i = src.indexOf('<', i + 1)) {
+            const tag = angleName(src, i);
+            if (tag && (!formattingOnly || formatting.test(tag))) {
+                formula.tags.push(tag);
+                const positions = this.pending.get(tag) ?? [];
+                positions.push(formula);
+                this.pending.set(tag, positions);
+            }
+        }
+    }
+}
+
+// Both block lookahead and angle pairing see the label of a link, but
+// skip code, images, destinations and titles. Preserve offsets when masking.
+function walkInline(inline: StateInline, html?: HtmlContext, formula?: (pos: number, end: number) => void): string {
     const { src, md } = inline;
-    if (!src.includes('`') && !src.includes('](') && !src.includes('][') && !(inline.env?.references && src.includes('!['))) {
+    if (!html && !src.includes('`') && !src.includes('](') && !src.includes('][') && !(inline.env?.references && src.includes('!['))) {
         return src;
+    }
+    if (html) {
+        // Even silent math must leave literal HTML visible to the probe.
+        inlineContexts.set(inline.tokens, { html, next: 0, needsProtection: true, pairing: !!formula });
     }
     let result = '';
     let offset = 0;
     let labelEnd = -1;
     let linkEnd = -1;
-    while (inline.pos < inline.posMax) {
+    let markers: Map<number, Token[]> | undefined;
+    while (inline.pos < src.length) {
         const start = inline.pos;
         if (start === labelEnd) {
             inline.pos = linkEnd;
+            inline.posMax = src.length;
         } else {
+            if (html?.foreign && /[*_~]/.test(src[start])) {
+                markers ??= resolveFormatting(inline);
+                for (const marker of markers.get(start) ?? []) {
+                    html.trackInline(marker);
+                }
+            }
             md.inline.skipToken(inline);
+            if (html?.foreign) {
+                const code = src[start] === '`' && inline.pos > start + 1 && /[^`]/.test(src.slice(start, inline.pos));
+                const image = src.startsWith('![', start) && inline.pos > start + 1;
+                const br = (src[start] === '\n' && (md.options.breaks || src.slice(start - 2, start) === '  '))
+                    || src.startsWith('\\\n', start);
+                if (code || image || br) {
+                    html.exitForeign();
+                }
+            }
             if (inline.pos === start + 1) {
                 continue;
             }
@@ -356,17 +468,65 @@ function maskInlineSyntax(inline: StateInline): string {
                     labelEnd = end;
                     linkEnd = inline.pos;
                     inline.pos = start + 1;
+                    inline.posMax = end;
                 }
                 continue;
+            }
+            if (html && src[start] === '<') {
+                html.scan(src.slice(start, inline.pos));
+            } else if (formula && !html?.protected && (src[start] === '$' || src[start] === '\\')) {
+                formula(start, inline.pos);
             }
             if (src[start] !== '`' && !src.startsWith('![', start)) {
                 continue;
             }
         }
-        result += src.slice(offset, start) + ' '.repeat(inline.pos - start);
-        offset = inline.pos;
+        if (!html) {
+            result += src.slice(offset, start) + ' '.repeat(inline.pos - start);
+            offset = inline.pos;
+        }
     }
     return result + src.slice(offset);
+}
+
+const laterPairs = new WeakMap<Token | Token[], Set<number>>();
+const formattingAngle = /<[abisu][ \t]*>/i;
+
+// Only active formatting survives the generated </p>. Index visible closers
+// once, giving real open tags priority over the nearest ambiguous operand.
+function pairParagraphs(state: StateCore, matchMath: MatchMath, options?: MarkdownKatexOptions) {
+    const pairs = new AnglePairs();
+    const { html } = pairs;
+    for (const token of state.tokens) {
+        html.trackContainer(token);
+        const src = token.content;
+        if (token.type === 'html_block') {
+            if (!(options?.enableMathInlineInHtml || options?.enableMathBlockInHtml) || !hasDelimitedAngle(src)) {
+                html.scan(src);
+                continue;
+            }
+            const tags = new TagPairs(src, matchMath, !!options.enableLatexDelimiters, options);
+            const paired = new Set<number>();
+            laterPairs.set(token, paired);
+            html.scan(src, {
+                angle(start, index) {
+                    const end = tags.formulaEnd(start, index);
+                    pairs.add(src, index, end, paired, true);
+                    return end;
+                }
+            });
+        } else if (token.type === 'inline' && token.children && src.includes('<')) {
+            const inline = new state.md.inline.State(src, state.md, state.env, []);
+            const paired = new Set<number>();
+            laterPairs.set(token.children, paired);
+            walkInline(inline, html, (pos, end) => {
+                const math = matchMath(src, pos);
+                if (math?.end === end && formattingAngle.test(math.content)) {
+                    pairs.add(src, src.indexOf('<', pos), end, paired, true);
+                }
+            });
+        }
+    }
 }
 
 class TagPairs {
@@ -471,46 +631,22 @@ class TagPairs {
         // In <b>$a<b>c$</b> the outer b claims the closer;
         // in $a<b>c$<i>note</i></b> only the ambiguous opening tag can claim it.
         const paired = new Set<number>();
-        const candidates = new Map<string, AngleFormula[]>();
         // A silent link-label probe hasn't emitted the label's opening tags.
         // Start from the same initial context in both passes, including the label.
         const outer = context instanceof HtmlContext ? context.comparisonTags() : inlineContexts.get(context.tokens)?.initialTags;
-        const probe = new HtmlContext(tag => {
-            if (tag[0] === '/' && probe.openTags.at(-1) !== tag.slice(1)) {
-                const openers = candidates.get(tag.slice(1));
-                let formula;
-                while ((formula = openers?.pop())) {
-                    if (!paired.has(formula.end)) {
-                        paired.add(formula.end);
-                        // Rejecting one angle makes its siblings real tags too.
-                        for (const name of formula.tags) {
-                            probe.openTag(name);
-                        }
-                        break;
-                    }
-                }
-            }
-        }, outer);
+        const candidates = new AnglePairs(outer);
         const inline = context instanceof HtmlContext ? undefined : new context.md.inline.State(src, context.md, context.env, []);
         this.paired = paired;
         if (inline) {
             // Silent link-label parsing can itself encounter math in this run.
             inlinePairs.set(inline, this);
         }
-        const visible = inline ? maskInlineSyntax(inline) : src;
-        probe.scan(visible, {
+        const visible = inline ? walkInline(inline) : src;
+        candidates.html.scan(visible, {
             angle: (start, pos) => {
-                const formula: AngleFormula = { end: pos === index ? end : this.formulaEnd(start, pos, visible), tags: [] };
-                for (let i = pos; i >= 0 && i < formula.end; i = visible.indexOf('<', i + 1)) {
-                    const tag = angleName(visible, i);
-                    if (tag) {
-                        formula.tags.push(tag);
-                        const positions = candidates.get(tag) ?? [];
-                        positions.push(formula);
-                        candidates.set(tag, positions);
-                    }
-                }
-                return formula.end;
+                const limit = pos === index ? end : this.formulaEnd(start, pos, visible);
+                candidates.add(visible, pos, limit, paired);
+                return limit;
             }
         }, inline, inline ? 0 : index);
         return paired.has(end);
@@ -522,16 +658,21 @@ export function containsHtml(state: StateInline, math: MathMatch, matchMath: Mat
     if (markup === '$$' && inlinePairs.get(state)?.isDisplayCloser(state.pos, math)) {
         return true;
     }
-    if (!content.includes('<')) {
+    const firstAngle = content.indexOf('<');
+    if (firstAngle < 0) {
         return false;
     }
+    const start = state.pos + markup.length;
     const crosses = crossesInlineTag(state.src, state.pos, math);
-    if (crosses && markup !== '$$') {
+    if (laterPairs.get(state.tokens)?.has(end) || (crosses && markup !== '$$')) {
         return true;
     }
+    if (!crosses && (!mayPairAngle(state.src, start + firstAngle, content)
+        || (inlineContexts.get(state.tokens)?.pairing && formattingAngle.test(content)))) {
+        return false;
+    }
     const pos = content.search(angle);
-    const start = state.pos + markup.length;
-    if (!crosses && (pos < 0 || state.src.indexOf('<', start + pos + 1) < 0)) {
+    if (!crosses && pos < 0) {
         return false;
     }
     let pairs = inlinePairs.get(state);
@@ -583,6 +724,9 @@ class TagStack {
             this.indexTag(name, this.names.length);
         }
         this.names.push(name);
+        if (name === 'select' || formattingBoundary.test(name)) {
+            (this.scopeBarriers ??= []).push(this.names.length - 1);
+        }
         if (paragraphScope.test(name)) {
             (this.paragraphScopes ??= []).push(name);
             if (name === 'table') {
@@ -600,9 +744,6 @@ class TagStack {
     }
 
     private indexTag(name: string, index: number) {
-        if (formattingBoundary.test(name)) {
-            (this.scopeBarriers ??= []).push(index);
-        }
         if (paragraphEnd.test(name) || specialElement.test(name)) {
             (this.barriers ??= []).push(index);
             if (name !== 'address' && name !== 'div' && name !== 'p') {
@@ -659,7 +800,8 @@ class TagStack {
 // Keep the context local to this parse and never pair delimiters across tags.
 class HtmlContext {
     private readonly protectedTags: { name: string; index: number; foreignStart: number }[] = [];
-    private reopen?: { tags: string[]; code: boolean };
+    private formattingAttributes?: Map<number, string>;
+    private reopen?: { tags: { name: string; attributes?: string }[]; code: boolean };
     private paragraph?: { depth: number; scopes: number };
     private scriptState: 'data' | 'escaped' | 'doubleEscaped' = 'data';
     private plaintext = false;
@@ -672,10 +814,18 @@ class HtmlContext {
     private attributes = '';
     private attribute: 'name' | 'beforeValue' | 'unquoted' = 'name';
 
-    constructor(private readonly onTag?: (tag: string) => void, private readonly tags = new TagStack()) { }
+    constructor(
+        private readonly onTag?: (tag: string) => void,
+        private readonly tags = new TagStack(),
+        private readonly onMarker?: (opening: boolean) => void,
+    ) { }
 
     get openTags(): readonly string[] {
         return this.tags.names;
+    }
+
+    hasOpen(name: string) {
+        return this.tags.lastIndex(name) >= 0;
     }
 
     private get top() {
@@ -686,7 +836,13 @@ class HtmlContext {
         return this.top === 'svg' || this.top === 'math';
     }
 
-    openTag(name: string, mode = protectedName.test(name) ? name : '') {
+    openTag(name: string, mode = protectedName.test(name) ? name : '', attributes?: string) {
+        if (this.onMarker && formattingBoundary.test(name)) {
+            this.onMarker(true);
+        }
+        if (attributes && formatting.test(name)) {
+            (this.formattingAttributes ??= new Map()).set(this.openTags.length, attributes);
+        }
         this.tags.push(name);
         if (mode) {
             const index = this.openTags.length - 1;
@@ -699,14 +855,31 @@ class HtmlContext {
     }
 
     private popTag() {
+        this.formattingAttributes?.delete(this.openTags.length - 1);
         const name = this.tags.pop();
         while (this.protectedTags.length && this.protectedTags[this.protectedTags.length - 1].index >= this.openTags.length) {
             this.protectedTags.pop();
         }
+        if (this.paragraph && this.paragraph.depth > this.openTags.length) {
+            this.paragraph.depth = this.openTags.length;
+        }
+        if (this.containers) {
+            this.trimDepths(this.containers);
+        }
+        if (this.inlineDepths) {
+            this.trimDepths(this.inlineDepths);
+        }
         if (formattingBoundary.test(name)) {
             this.reopen = undefined;
+            this.onMarker?.(false);
         }
         return name;
+    }
+
+    private trimDepths(depths: number[]) {
+        for (let i = depths.length - 1; i >= 0 && depths[i] > this.openTags.length; i--) {
+            depths[i] = this.openTags.length;
+        }
     }
 
     private closeTag(name: string) {
@@ -733,7 +906,9 @@ class HtmlContext {
             return;
         }
         const form = name === 'form' && this.tags.lastIndex('template') < 0;
-        const index = form ? this.tags.formIndex ?? -1 : this.tags.lastIndex(name);
+        const index = form ? this.tags.formIndex ?? -1 : heading.test(name)
+            ? Math.max(...headings.map(tag => this.tags.lastIndex(tag)))
+            : this.tags.lastIndex(name);
         if (form) {
             this.tags.formIndex = undefined;
         }
@@ -755,6 +930,7 @@ class HtmlContext {
         if (form || (barrier && formatting.test(name))) {
             // Removing a form or misnested formatting does not close the
             // intervening block. Keep indices stable until descendants pop.
+            this.formattingAttributes?.delete(index);
             this.tags.remove(index);
             if (top?.index === index) {
                 this.protectedTags.pop();
@@ -776,6 +952,7 @@ class HtmlContext {
         const closingTable = explicit && this.openTags[depth] === 'table';
         let reconstruct = true;
         while (this.openTags.length > depth) {
+            const attributes = this.formattingAttributes?.get(this.openTags.length - 1);
             const tag = this.popTag();
             // Popping a table past an unclosed formatting marker leaves the
             // formatting before that marker outside the reconstruction list.
@@ -784,7 +961,7 @@ class HtmlContext {
             }
             if (reconstruct && (!explicit || this.openTags.length > depth) && formatting.test(tag)) {
                 this.reopen ??= { tags: [], code: false };
-                this.reopen.tags.push(tag);
+                this.reopen.tags.push({ name: tag, attributes });
                 this.reopen.code ||= tag === 'code';
             }
         }
@@ -796,8 +973,25 @@ class HtmlContext {
         if (!this.reopen) {
             return;
         }
-        while (this.reopen.tags.length) {
-            this.openTag(this.reopen.tags.pop()!);
+        const tags = this.reopen.tags;
+        // Only the newest three equivalent entries can be reconstructed.
+        // This limit never evicts elements still on the open stack.
+        if (tags.length > 3) {
+            const counts = new Map<string, number>();
+            let kept = 0;
+            for (const tag of tags) {
+                const key = tag.attributes ? formattingKey(tag.name, tag.attributes) : tag.name;
+                const count = counts.get(key) ?? 0;
+                if (count < 3) {
+                    counts.set(key, count + 1);
+                    tags[kept++] = tag;
+                }
+            }
+            tags.length = kept;
+        }
+        while (tags.length) {
+            const { name, attributes } = tags.pop()!;
+            this.openTag(name, undefined, attributes);
         }
         this.reopen = undefined;
     }
@@ -827,7 +1021,7 @@ class HtmlContext {
         }
     }
 
-    private exitForeign() {
+    exitForeign() {
         let top = this.protectedTags.at(-1);
         while (top && (top.name === 'svg' || top.name === 'math')) {
             while (this.openTags.length > top.index) {
@@ -840,8 +1034,11 @@ class HtmlContext {
     private closeImplied(name: string) {
         this.closeParagraph(name);
         const scope = this.tags.paragraphScopes?.at(-1);
-        if (scope && ((cellName.test(scope) && cellName.test(name)) || (scope === 'table' && name === 'table'))) {
+        if (scope && cellName.test(scope) && cellName.test(name)) {
             this.closeTag(scope);
+        } else if (name === 'table' && (scope === 'select' ? this.tags.paragraphScopes?.at(-2) : scope) === 'table') {
+            // A select blocks ordinary end tags, not table insertion mode.
+            this.closeTag('table');
         }
         const top = this.openTags.at(-1);
         if (!top) {
@@ -891,7 +1088,7 @@ class HtmlContext {
             }
         }
         if (token.nesting === 1) {
-            (this.inlineDepths ??= []).push(literal ? -1 : this.openTags.length);
+            (this.inlineDepths ??= []).push(literal || this.foreign ? -1 : this.openTags.length);
         }
     }
 
@@ -917,6 +1114,11 @@ class HtmlContext {
         }
         const top = this.top;
         const literal = this.plaintext || this.until || this.tag || top === 'script' || (top && rawTextClosers.has(top));
+        // Reconstruct before recording the generated container's depth so
+        // retained formatting isn't popped and replayed on every block.
+        if (opening && !literal && this.reopen) {
+            this.restoreFormatting();
+        }
         // A generated <p> is not itself raw HTML. A block start can already
         // have closed it before Markdown-it emits the corresponding </p>.
         if (token.tag === 'p') {
@@ -929,6 +1131,9 @@ class HtmlContext {
             return;
         }
         const cell = cellName.test(token.tag);
+        if (cell && !literal) {
+            this.onMarker?.(opening);
+        }
         if (!cell && token.tag !== 'blockquote' && token.tag !== 'li' && !heading.test(token.tag)) {
             return;
         }
@@ -1031,6 +1236,13 @@ class HtmlContext {
         if (name === 'body' || name === 'head' || name === 'html') {
             return;
         }
+        if ((name === 'input' || name === 'select') && this.tags.lastIndex('select') >= 0) {
+            const depth = this.openTags.length;
+            this.closeTag('select');
+            if (name === 'select' && this.openTags.length < depth) {
+                return;
+            }
+        }
         if (!this.tags.tables && (cellName.test(name) || (name !== 'table' && tableFrame.test(name)) || name === 'caption')) {
             return;
         }
@@ -1045,7 +1257,7 @@ class HtmlContext {
             }
             return;
         }
-        if ((!top || top === '#integration') && (this.openTags.length || this.paragraph)) {
+        if ((!top || top === '#integration' || name === 'table') && (this.openTags.length || this.paragraph)) {
             this.closeImplied(name);
         }
         if (form) {
@@ -1060,13 +1272,13 @@ class HtmlContext {
                 this.openTag(':' + name, name);
             }
         } else if (name !== '!' && !voidTag.test(name)) {
-            this.openTag(name);
+            this.openTag(name, undefined, this.attributes);
         }
     }
 
     private continueTag(src: string, pos: number, requireEnd = false): number {
         const start = pos;
-        const collect = this.tag === 'font' || this.tag === 'annotation-xml';
+        const collect = this.tag === 'annotation-xml' || formatting.test(this.tag);
         while (this.tag && pos < src.length) {
             const char = src[pos++];
             if (this.quote) {
@@ -1186,7 +1398,7 @@ class HtmlContext {
                     // An apparent raw attribute can span several formulas, e.g.
                     // "$x<y + z$ and $u$ if $y>z$". Check the first formula alone.
                     operandAt.lastIndex = match.index;
-                    if (math && !top && (match[2] || match[0].includes('$') || angleName(src, match.index) || operandAt.test(src))) {
+                    if (math && !top && match[0][1] !== '/' && (match[2] || match[0].includes('$') || angleName(src, match.index) || operandAt.test(src))) {
                         mathEnd = math.angle(mathEnd, match.index);
                         if (mathEnd > match.index) {
                             pattern.lastIndex = mathEnd;
@@ -1230,49 +1442,101 @@ class HtmlContext {
                             this.until = bogusCommentEnd;
                         }
                         break;
-                    default: this.tag = match[0].slice(1).toLowerCase();
+                    default: {
+                        const name = match[0].slice(1).toLowerCase();
+                        if (src[pos] === '>') {
+                            this.finishTag(name, false);
+                            pos++;
+                        } else {
+                            this.tag = name;
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-function hasAmbiguousComparison(src: string): boolean {
-    const end = src.lastIndexOf('</');
-    if (end <= 0) {
-        return false;
+function delimitedAngles(src: string) {
+    const end = Math.max(src.lastIndexOf('$'), src.lastIndexOf('\\'));
+    if (end <= 0 || src.indexOf('<') >= end) {
+        return '';
     }
-    return angle.test(src.slice(0, end));
+    const start = src.search(/[$\\]/);
+    const tag = src.indexOf('<', start);
+    return tag >= 0 && tag < end ? src.slice(tag, end) : '';
+}
+
+function hasDelimitedAngle(src: string): boolean {
+    return angle.test(delimitedAngles(src));
 }
 
 // An earlier tag can change entity decoding or claim the closing tag of an apparent comparison.
-function needsEarlierTags(state: StateCore): boolean {
+function prepareTagPairs(state: StateCore, matchMath: MatchMath, options?: MarkdownKatexOptions): boolean {
     const entities = state.src.includes('&');
-    if (!entities && !state.src.includes('</')) {
+    const closers = angleCloser.test(state.src);
+    if (!entities && !closers) {
         return false;
     }
     let seenTag = false;
-    for (const { type, content } of state.tokens) {
-        if (type === 'math_block' || (type === 'inline' && /[$\\]/.test(content))) {
-            // A block start in the same inline run can close the generated
-            // paragraph and any span opened before it.
-            if ((entities && content.includes('&') && (seenTag || content.includes('<')))
-                || (seenTag && type === 'inline' && hasAmbiguousComparison(content))) {
+    let needed = false;
+    const firstAngle = new Map<string, number>();
+    for (let i = 0; i < state.tokens.length; i++) {
+        const { type, content } = state.tokens[i];
+        if (type !== 'inline' && type !== 'math_block' && type !== 'html_block') {
+            continue;
+        }
+        const tags = content.includes('<');
+        if (entities && (seenTag || tags) && content.includes('&') && (type === 'math_block' || /[$\\]/.test(content))) {
+            if (!closers) {
                 return true;
             }
+            needed = true;
         }
-        seenTag ||= type === 'html_block' || (type === 'inline' && content.includes('<'));
+        if (!tags || type === 'math_block') {
+            continue;
+        }
+        const possible = closers && delimitedAngles(content);
+        if (possible) {
+            angles.lastIndex = 0;
+            let match;
+            while ((match = angles.exec(possible))) {
+                const name = match[0].slice(1, -1).trimEnd().toLowerCase();
+                if (!firstAngle.has(name)) {
+                    firstAngle.set(name, i);
+                }
+            }
+        }
+        if (firstAngle.size && hasFreeCloser(content)) {
+            angleClosers.lastIndex = 0;
+            let match;
+            while ((match = angleClosers.exec(content))) {
+                const name = match[1].toLowerCase();
+                const first = firstAngle.get(name);
+                if (first !== undefined && first < i && formatting.test(name)) {
+                    pairParagraphs(state, matchMath, options);
+                    return true;
+                }
+                needed ||= first !== undefined && seenTag && !!possible && type === 'inline';
+            }
+        }
+        seenTag = true;
     }
-    return false;
+    return needed;
 }
 
 export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions | undefined, matchMath: MatchMath) {
     if (!state.md.options.html || !state.src.includes('<')) {
         return;
     }
+    if (!state.src.includes('$') && !(options?.enableLatexDelimiters && /\\[([]/.test(state.src))
+        && !(options?.enableBareBlocks && state.src.includes('\\begin'))
+        && !(options?.enableFencedBlocks && /(?:```|~~~)/.test(state.src))) {
+        return;
+    }
     const enabled = options?.enableMathInlineInHtml || options?.enableMathBlockInHtml;
-    const scanBlocks = (enabled || state.src.includes('<!--')) && state.tokens.some(t => t.type === 'html_block');
-    if (!scanBlocks && !protectedTag.test(state.src) && !needsEarlierTags(state)) {
+    const scanBlocks = (enabled || state.src.includes('<!--')) && state.tokens.some(t => t.type === 'html_block' && !simpleBlock.test(t.content));
+    if (!prepareTagPairs(state, matchMath, options) && !scanBlocks && !needsProtection.test(state.src)) {
         return;
     }
     const context = new HtmlContext();
@@ -1323,9 +1587,9 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
                     }
                     token.content = token.content.slice(end);
                 }
-                const initialTags = context.inHtml && hasAmbiguousComparison(token.content) ? context.comparisonTags() : undefined;
-                const needsProtection = context.protected || protectedTag.test(token.content);
-                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance, needsProtection });
+                const initialTags = context.inHtml && token.content.includes('</') && hasDelimitedAngle(token.content) ? context.comparisonTags() : undefined;
+                const protect = context.protected || needsProtection.test(token.content);
+                inlineContexts.set(token.children, { html: context, initialTags, next: 0, advance, needsProtection: protect });
                 return;
             }
         }
@@ -1390,7 +1654,7 @@ export function handleMathInHtml(state: StateCore, options: MarkdownKatexOptions
             angle(start, index) {
                 const tags = getPairs();
                 const end = tags.formulaEnd(start, index);
-                return end > index && tags.has(index, end, context) ? index : end;
+                return end > index && (laterPairs.get(token)?.has(end) || tags.has(index, end, context)) ? index : end;
             }
         });
         pushHtml(src.length);

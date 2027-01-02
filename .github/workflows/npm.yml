@@ -48,18 +48,14 @@ jobs:
           for name in adoption01 adoption02 blocks inbody01 tables01 math svg namespace-sensitivity void-in-phrasing template; do
             curl -fsSL --retry 3 "https://raw.githubusercontent.com/web-platform-tests/wpt/8746bafe086e036b5e5be028ac200e4a595ef3d0/html/syntax/parsing/resources/$name.dat" -o "wpt/$name.dat"
           done
-      - name: Test with the locked and VS Code versions of markdown-it
+      - name: Test with the locked, VS Code and older versions of markdown-it
         env:
           CI: true
           KATEX_TEST_BASELINE: dist/test-baseline/dist/index.js
           KATEX_TEST_FIXTURES: ${{ runner.temp }}/fixtures
         run: |
           npm test
-          npm install --no-save markdown-it@14.3.3
-          npm test
-      - name: Smoke test older markdown-it versions
-        run: |
-          for version in 12.3.0 13.0.2; do
+          for version in 14.3.3 12.3.0 13.0.2; do
             npm install --no-save "markdown-it@$version"
-            node --test --test-name-pattern='ESM and CommonJS|display math respects|generated formatting|stateful inline' test/{rendering,parsing}.test.mts
+            npm test
           done

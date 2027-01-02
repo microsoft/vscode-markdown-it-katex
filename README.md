@@ -38,18 +38,26 @@ Stateful inline rules check reference numbering inside and around formulas.
 Rendering tests also check the parsed DOM around bare equations so that browser
 repairs to invalid nested paragraphs are visible.
 
+The suite exercises all combinations of the five syntax switches with Markdown
+HTML on and off. It checks incomplete editor input, list and quote source maps,
+link labels, TeX whitespace and comments, custom renderers and parse errors.
+Scaling tests count tag visits and line reads on increasingly nested or
+incomplete inputs, independent of machine speed.
+
 [CI](.github/workflows/npm.yml) runs on pull requests and pushes to `main`.
-It runs smoke tests on markdown-it 12.3.0 and 13.0.2 and the full suite on
-the locked version and VS Code's version (14.3.3). Set either environment
+It runs the full suite on markdown-it 12.3.0, 13.0.2, the locked version
+and VS Code's version (14.3.3). Set either environment
 variable before `npm test` to repeat the corresponding CI check locally:
 
 - `KATEX_TEST_BASELINE`: path to `dist/index.js` in a compiled checkout of
-  `main` for comparisons of dollar-delimited angles, spacing and punctuation.
+  `main` for comparisons of dollar-delimited angles, spacing, punctuation
+  and formulas in Markdown formatting, links and tables.
 - `KATEX_TEST_FIXTURES`: directory containing CommonMark's `spec.json`, the
   `markdown-it` fixture directory, html5lib's `tokenizer`, the jQuery API's
   `entries` and `wpt` with the selected Web Platform Tests HTML tree-construction
   `.dat` files. Tests compare unmodified Markdown examples with stock markdown-it
-  in default and HTML math modes. They check html5lib text references and
+  in default and HTML math modes. They insert all four delimiter styles into
+  CommonMark text and check the surrounding markup, check html5lib text references and
   insert math into upstream examples to verify where it renders and where
   it stays literal. Use the versions pinned in the workflow.
 
@@ -181,6 +189,11 @@ Set `enableBareBlocks` to `true` to render matching `\begin{...}` and
 `\end{...}` environments starting on their own line without dollar signs.
 An environment immediately following prose uses an embedded display, leaving
 trailing text and subsequent equations in the same paragraph.
+The parser matches nested environment names, skips TeX comments and `\verb`
+spans, and accepts whitespace or comments before the name. Matrix products,
+scripts and common continuations such as `\end{bmatrix}^T + \frac{1}{2}`
+stay in the display. Use explicit delimiters for expressions where the end of
+the math could be mistaken for prose.
 
 With Markdown-it's `html` enabled, inline formatting tags can surround math,
 as in `Mean <span>$x$</span>`. For math in **raw HTML blocks** such as
@@ -218,8 +231,9 @@ A trailing slash on a non-void HTML tag such as `<span/>` does not close it.
 Subscripts in `$<a_n>$` and `$x<y_1>z$` render as math. Bare identifiers
 in angle brackets can include spaces or tabs before `>`. Expressions such as
 `$a <b> c$`, `$a<b >c$`, `$<x >^2$`, `$a<bc>d$`, `$<xy>$` and `$a<x1>b$`
-are math unless they open a matching HTML element in the same text block,
-as in `$a<b>c$<i>note</i></b>`. Multi-letter HTML elements such as `<br>`
+are math unless they open a matching HTML element, as in
+`$a<b>c$<i>note</i></b>`. A formatting element such as `<b>` can also
+have its matching `</b>` in a later paragraph. Multi-letter HTML elements such as `<br>`
 and `<span>` are boundaries. Tag matching sees formatting in link labels,
 but skips destinations, titles and image descriptions, including shortcut
 reference images. An enclosing `<b>` takes precedence,

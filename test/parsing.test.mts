@@ -4,7 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import mdIt from 'markdown-it';
 import mdk, { type MarkdownKatexOptions } from '@vscode/markdown-it-katex';
 
@@ -46,6 +47,47 @@ test('displays immediately after list prose stay in their item', () => {
 	assert.deepEqual(math(md, '> $$\n> x\n$$\n\nafter'), [['math_block', 'x']]);
 	assert.match(md.render('- $$\n  x\n\n# heading'), /<h1>heading<\/h1>/);
 	assert.match(md.render('- a\n$$x$$\n      $$literal$$\n- b'), /<pre><code>\$\$literal\$\$/);
+});
+
+for (const display of ['$$\na = b\n$$', '\\[a = b\\]', '\\[\na = b\n\\]']) {
+	test(`list paragraphs end before ${JSON.stringify(display)} and emit each display once`, () => {
+		const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+		for (const [prefix, indent, next, level] of [
+			['1. ', '', '2. ', 2], ['- ', '', '- ', 2], ['> 1. ', '> ', '> 2. ', 3], ['- outer\n  * ', '  ', '  * ', 4]
+		] as const) {
+			const start = prefix.split('\n').length;
+			const end = start + display.split('\n').length;
+			for (const adjacent of [false, true]) {
+				const source = `${prefix}Compute\n${indent}${display.replaceAll('\n', '\n' + indent)}\n`
+					+ (adjacent ? `${indent}\\[c\\]\n` : '') + `${next}Next\n\n# After`;
+				const tokens = md.parse(source, {});
+				const last = end + Number(adjacent);
+				assert.deepEqual(tokens.flatMap(t => t.children ?? t).filter(t => t.tag === 'math').map(t => [t.type, t.content.trim(), t.map, t.level]), [
+					['math_block', 'a = b', [start, end], level],
+					...(adjacent ? [['math_block', 'c', [end, last], level]] : [])
+				], source);
+				assert.deepEqual(tokens.filter(t => t.type === 'inline').slice(-3).map(t => [t.content, t.map]), [
+					['Compute', [start - 1, start]], ['Next', [last, last + 1]], ['After', [last + 2, last + 3]]
+				], source);
+			}
+		}
+	});
+}
+
+test('an indented list display accepts an outdented body without consuming the next block', () => {
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	for (const [open, close] of [['$$', '$$'], ['\\[', '\\]']]) {
+		const source = `- item\n  ${open}\nx\n${close}\npara`;
+		const tokens = md.parse(source, {});
+		assert.deepEqual(tokens.filter(t => t.tag === 'math').map(t => [t.level, t.map, t.content.trim()]), [[2, [1, 4], 'x']]);
+		assert.deepEqual(tokens.filter(t => t.type === 'inline').map(t => t.content), ['item', 'para']);
+		assert.deepEqual(math(md, `- outer\n  - inner\n    ${open}\n  x\n  ${close}\n  - next\n- end`), [['math_block', 'x']]);
+	}
+	const interrupted = md.parse('- item\n  $$\n- sibling\n$$x$$\n\n# After', {});
+	assert.equal(interrupted.filter(t => t.type === 'list_item_open').length, 2);
+	assert.deepEqual(interrupted.filter(t => t.type === 'inline').map(t => t.content), ['item', 'sibling', 'After']);
+	const unfinished = md.parse('- item\n  $$\noutside\n# After', {});
+	assert.deepEqual(unfinished.filter(t => t.type === 'inline').map(t => t.content), ['item', 'outside', 'After']);
 });
 
 test('lazy blockquote continuations keep the display in the quote and following prose outside', () => {
@@ -105,21 +147,63 @@ test('comparison lookahead inherits foreign context across split comments and CD
 	}
 });
 
+// Count visits to one tag instead of timing the parser on CI.
+function tagVisits(t: TestContext, md: mdIt, source: string, tag: string, expected: string[]) {
+	const classify = t.mock.method(RegExp.prototype, 'test');
+	let formulas;
+	try {
+		formulas = math(md, source);
+	} finally {
+		classify.mock.restore();
+	}
+	assert.deepEqual(formulas.map(([, content]) => content), expected);
+	return classify.mock.calls.filter(call => call.arguments[0] === tag).length;
+}
+
 test('comparison lookahead does not reclassify unchanged ancestors as wrappers accumulate', t => {
 	const md = mdIt({ html: true }).use(mdk, htmlOptions);
 	for (const [block, expected] of [
 		['<div><svg><!--\n\n--><svg></svg></svg> $a<b>c$</b> then $z$\n\n', ['z']],
 		['<div><b><form> $a<b>c$</form></b></aside> then $z$\n\n', ['a<b>c', 'z']]
 	] as const) {
-		// Count visits to one fixed outer tag instead of timing the parser on CI.
 		function visits(count: number) {
-			const classify = t.mock.method(RegExp.prototype, 'test');
-			const formulas = math(md, '<div><x-wrapper>\n\n' + block.repeat(count));
-			classify.mock.restore();
-			assert.deepEqual(formulas.map(([, content]) => content), Array(count).fill(expected).flat());
-			return classify.mock.calls.filter(call => call.arguments[0] === 'x-wrapper').length;
+			return tagVisits(t, md, '<div><x-wrapper>\n\n' + block.repeat(count), 'x-wrapper', Array(count).fill(expected).flat());
 		}
 		assert.equal(visits(32), visits(4));
+	}
+});
+
+test('reconstructing unclosed formatting across paragraphs scales with input length', t => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const prefix of ['', '- ', '# ', '> ']) {
+		function visits(count: number) {
+			const source = Array.from({ length: count }, (_, i) =>
+				`${prefix}Use <i id="${i}">a and <code>$b$</code> then $y$\n\n`).join('');
+			return tagVisits(t, md, source, 'i', Array(count).fill('y'));
+		}
+		const small = visits(12);
+		const large = visits(48);
+		assert.ok(large <= 6 * small, `${prefix}4x paragraphs: ${small} to ${large} tag visits`);
+	}
+});
+
+test('reconstruction keeps at most three equivalent formatting entries, including their attributes', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const [attributes, expected] of [
+		[['id=x class=y', 'class=y id=x', 'ID="x" class=y', 'id=&#120; class=y'], ['x', 'y']],
+		[['id=a', 'id=b', 'id=c', 'id=d'], ['y']]
+	]) {
+		const starts = attributes.map(attrs => `<code ${attrs}>`);
+		const source = `First ${starts.join('')}text\n\nThen ${'</code>'.repeat(3)} $x$</code> $y$`;
+		assert.deepEqual(math(md, source).map(([, tex]) => tex), expected, source);
+	}
+	assert.deepEqual(math(md, 'x <code>a\n\n'.repeat(5) + '</code>'.repeat(3) + ' $z$'), []);
+});
+
+test('closing inherited formatting inside a generated container resets its saved depth', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const prefix of ['- ', '# ', '> ', '']) {
+		assert.deepEqual(math(md, `<b>\n\n${prefix}a</b> <span>x\n\n$z &lt; y$`), [['math_inline', 'z &lt; y']]);
 	}
 });
 
@@ -129,6 +213,36 @@ test('comparison lookahead forgets replaced and removed ancestors between blocks
 	assert.deepEqual(math(md, replaced), [['math_inline', 'a<b>c'], ['math_inline', 'z'], ['math_inline', 'w']]);
 	const removed = '<div><b><div> $x<i>y$</i>\n\n</b>\n\n</div> $a<b>c$</b> and $z$';
 	assert.deepEqual(math(md, removed), [['math_inline', 'z']]);
+});
+
+test('rejecting nested bare environments does not repeatedly scan enclosed lines', () => {
+	// Count line-end reads, not wall time: each blank line makes another block opener eligible.
+	function reads(depth: number, body: string, suffix: string) {
+		const md = mdIt().use(mdk, { enableBareBlocks: true });
+		let count = 0;
+		md.block.ruler.before('table', 'count_line_reads', (state, start, end, silent) => {
+			if (!start && !silent) {
+				state.eMarks = new Proxy(state.eMarks, {
+					get(target, key, receiver) {
+						if (typeof key === 'string' && /^\d+$/.test(key)) {
+							count++;
+						}
+						return Reflect.get(target, key, receiver);
+					}
+				});
+			}
+			return false;
+		});
+		const source = '\\begin{equation}\n\n'.repeat(depth) + body + `\\end{equation}${suffix}\n`.repeat(depth);
+		assert.deepEqual(math(md, `${source}\n# After\n\n$z$`), [['math_inline', 'z']]);
+		assert.ok(count > 0);
+		return count;
+	}
+	for (const [body, suffix] of [['x\n', ' more'], ['# Heading\n\n', '']]) {
+		const small = reads(50, body, suffix);
+		const large = reads(200, body, suffix);
+		assert.ok(large <= 6 * small, `4x depth: ${small} to ${large} line reads`);
+	}
 });
 
 test('LaTeX delimiters are opt-in and reuse the existing renderers', () => {
@@ -145,6 +259,87 @@ test('LaTeX delimiters are opt-in and reuse the existing renderers', () => {
 		assert.equal(md.render(text), mdIt().render(text), text);
 	}
 	assert.deepEqual(math(md, String.raw`\(x\\)y\) then \(z\)`), [['math_inline', 'x\\\\)y'], ['math_inline', 'z']]);
+});
+
+test('escaped delimiters obey backslash parity and recover at the next formula', () => {
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	for (const [open, close, type] of [
+		['$', '$', 'math_inline'], ['$$', '$$', 'math_inline_block'],
+		['\\(', '\\)', 'math_inline'], ['\\[', '\\]', 'math_inline_block']
+	]) {
+		for (let n = 0; n <= 6; n++) {
+			const slashes = '\\'.repeat(n);
+			const source = `Before ${slashes}${open}x${close}\n\nAfter ${open}z${close}`;
+			assert.deepEqual(math(md, source), [...(n % 2 ? [] : [[type, 'x']]), [type, 'z']], source);
+			const body = `x${slashes}` + (n % 2 ? `${close}y` : '');
+			const escaped = `Before ${open}${body}${close} then ${open}z${close}`;
+			assert.deepEqual(math(md, escaped), [[type, body], [type, 'z']], escaped);
+		}
+	}
+});
+
+test('unfinished delimiters cannot cross Markdown blocks, code or link metadata', () => {
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	const stock = mdIt();
+	for (const [open, close] of [['$', '$'], ['$$', '$$'], ['\\(', '\\)'], ['\\[', '\\]']]) {
+		for (const template of ['Before OPENx\n\n# yCLOSE', 'Before OPENx\n\n- yCLOSE', '[x](url "OPEN") yCLOSE',
+			'`OPENx` yCLOSE', '    OPENx\n    yCLOSE', '~~~tex\nOPENx\n\nyCLOSE\n~~~']) {
+			const source = template.replace('OPEN', () => open).replace('CLOSE', () => close);
+			assert.equal(md.render(`${source}\n\n$z$`), stock.render(source) + md.render('$z$'), source);
+		}
+	}
+});
+
+test('empty, restarted and trailing-text bracket displays preserve Markdown boundaries across line endings', () => {
+	const md = mdIt().use(mdk, { enableLatexDelimiters: true });
+	const stock = mdIt();
+	assert.equal(md.render('\\[x \\[y\\]'), md.render('\\[x $$y$$'));
+	for (const eol of ['\n', '\r\n', '\r']) {
+		for (const display of ['\\[ \\]', '\\[\n \t\n\\]', '\\[\nunclosed']) {
+			const source = `${display}\n\n# After`.replaceAll('\n', eol);
+			assert.equal(md.render(source), stock.render(source), source);
+		}
+		assert.equal(md.render(`\\[x${eol}\\[y\\]`), md.render('\\[x\n$$y$$'));
+		const trailing = `\\[${eol}x${eol}\\] after`;
+		assert.deepEqual(math(md, trailing), [['math_inline_block', 'x']]);
+		assert.ok(md.render(trailing).endsWith(' after</p>\n'));
+	}
+});
+
+test('ASCII identifiers and currency stay literal; non-Latin prose and punctuation can abut math', () => {
+	const md = mdIt().use(mdk);
+	const stock = mdIt();
+	for (const source of ['a$x$b', '2$x$', '$x$2', '_$x$_', 'USD$5.00 and $10.00']) {
+		assert.equal(md.render(source), stock.render(source), source);
+	}
+	for (const source of ['\u4e2d$x$\u6587', '\u0627$x$\u0628', '\u2192$x$\u2190', '\u00a0$x$\u00a0', '$x$\uff01', '$x$\u200b']) {
+		assert.deepEqual(math(md, source), [['math_inline', 'x']], source);
+	}
+});
+
+test('incomplete editor input keeps source maps in range and cannot leak state to the next document', () => {
+	const md = mdIt({ html: true, linkify: true }).use(mdk, { ...htmlOptions, enableBareBlocks: true, enableFencedBlocks: true });
+	const probe = '[$z$](url) and <span>$x &lt; y$</span>';
+	const expected = md.renderInline(probe);
+	for (const document of [
+		'> - [label $a_b$](url "title")\n>   \\[\n>   x+1\n>   \\]\n\n# End',
+		'<div><code title="a > $x$">\n\n$$\nliteral\n</code></div>\n\n$x$',
+		'<math><annotation-xml encoding="text/html"><b>$x$</b></annotation-xml></math>',
+		'Before\n\\begin{equation}\\begin{split}x&=y\\end{split}\\end{equation} after',
+		'~~~~math\nx_1+1\n~~~~\n\n| a | b |\n|---|---|\n| $x$ | `$$` |',
+		'<!-- note -->\n\n<svg><title>name</title></svg> *[text][id]*\n\n[id]: url'
+	]) {
+		for (let i = 0; i <= document.length; i++) {
+			const source = document.slice(0, i);
+			const lines = source.split('\n').length;
+			for (const { map } of md.parse(source, {})) {
+				if (map) {
+					assert.ok(0 <= map[0] && map[0] < map[1] && map[1] <= lines, `${source}: ${map}`);
+				}
+			}
+			assert.equal(md.renderInline(probe), expected, source);
+		}
+	}
 });
 
 test('inline formatting permits math without consuming markup or code', () => {
@@ -448,6 +643,38 @@ test('unmatched displays in protected HTML do not consume later Markdown blocks'
 	}
 });
 
+test('only live HTML in a link label can protect a later display', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	for (const link of ['[<span>literal](url)', '[<code>literal</code>](url)', '[`<code>`](url)', '[\\<code>literal](url)',
+		'![<code>literal](image)', '[![<code>literal](image)](url)', '[label](<code>)', '[label](url "<code>")',
+		'[label][id]\n\n[id]: url "<code>"']) {
+		const source = `${link}\n\n$$\nx\n$$\n\n# After\n\n$z$`;
+		assert.deepEqual(math(md, source), [['math_block', 'x'], ['math_inline', 'z']], source);
+	}
+});
+
+for (const opener of ['\\[', '\\begin{equation}', '$$']) {
+	test(`HTML in inline and reference link labels protects an unmatched ${opener} without swallowing blocks`, () => {
+		const stock = mdIt({ html: true });
+		const failures: string[] = [];
+		for (const enableBareBlocks of [false, true]) {
+			const md = mdIt({ html: true }).use(mdk, { ...htmlOptions, enableBareBlocks });
+			for (const label of ['<code>literal', '*<code>literal*', '<textarea>literal']) {
+				const tag = label.includes('<code>') ? 'code' : 'textarea';
+				for (const [suffix, definition] of [['(url)', ''], ['[ref]', '[ref]: url\n\n'], ['[]', `[${label}]: url\n\n`], ['', `[${label}]: url\n\n`]]) {
+					const source = `${definition}[${label}]${suffix}\n\n${opener}\nliteral\n</${tag}>\n\n# Heading\n\n- item\n\n> quote\n\n$z$`;
+					const expected = stock.render(source.replace('$z$', 'PROBE')).replace('PROBE', () => md.renderInline('$z$'));
+					const maps = (parser: mdIt) => parser.parse(source, {}).map(t => [t.type, t.map]);
+					if (!isDeepStrictEqual(maps(md), maps(stock)) || md.render(source) !== expected) {
+						failures.push(source);
+					}
+				}
+			}
+		}
+		assert.equal(failures.length, 0, failures[0]);
+	});
+}
+
 test('protected closing tags can put the final angle on the next line', () => {
 	for (const options of [{}, htmlOptions]) {
 		const md = mdIt({ html: true }).use(mdk, { ...options, enableBareBlocks: true });
@@ -457,6 +684,17 @@ test('protected closing tags can put the final angle on the next line', () => {
 			assert.ok(html.includes(`</${tag}\n></div>`), tag);
 			assert.match(html, /<h1>heading<\/h1>\s*<p><span class="katex">/);
 		}
+	}
+});
+
+test('successive protected displays and split closing tags release following Markdown exactly once', () => {
+	const md = mdIt({ html: true }).use(mdk, { ...htmlOptions, enableBareBlocks: true });
+	for (const body of ['$$x$$\n\n$$y$$\n\n$$\ntext\n</code>', '$$text</code>',
+		'\\begin{equation}x\n</code\n>\\end{equation}', '\\begin{equation}x\n</code\n>\n\\end{equation}\n',
+		'\\begin{equation}x\n</code>\n\\end{equation}\n', '\\[text</code>']) {
+		const source = `<div><code>\n\n${body}</div>\n\n# After\n\n$z$`;
+		assert.deepEqual(math(md, source), [['math_inline', 'z']], source);
+		assert.equal(md.render(source).match(/<h1>After<\/h1>/g)?.length, 1, source);
 	}
 });
 
@@ -472,6 +710,15 @@ test('silent paragraph probes leave protected displays in source order', () => {
 				['prose', 'literal', '</code\n>', '<h1>After</h1>', 'class="katex"'], src);
 		}
 	}
+});
+
+test('a closed HTML element in prose does not block a display containing TeX tag text', () => {
+	const md = mdIt({ html: true }).use(mdk, htmlOptions);
+	const tokens = md.parse('Before *<span>intro</span>*\n$$\n\\text{</code>}\n$$\n# After', {});
+	assert.deepEqual(tokens.filter(t => t.map).map(t => [t.type, t.map]), [
+		['paragraph_open', [0, 1]], ['inline', [0, 1]], ['math_block', [1, 4]], ['heading_open', [4, 5]], ['inline', [4, 5]]
+	]);
+	assert.equal(tokens.find(t => t.type === 'math_block')?.content, '\\text{</code>}\n');
 });
 
 test('Markdown containers restore outer tags without losing nested or reconstructed formatting', () => {
